@@ -59,3 +59,12 @@ build/
 dist/
 *.spec
 build_log.txt
+
+# 打包与本地环境（体积大、可重建，不进版本控制）
+.python/
+.venv-build/
+dist/
+dist_new/
+build/
+build_new/
+release/

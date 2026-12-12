@@ -12,6 +12,17 @@
       "website": "https://maa.plus/"
     },
     {
+      "key": "MAA-PRTS",
+      "display": "MAA-PRTS",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MAA-PRTS",
+      "mc_image": "/api/misc/static/project/MAA-PRTS.webp",
+      "icon": "assets/icons/MAA-PRTS.png",
+      "website": "https://github.com/OriginiumLab/MAA-PRTS"
+    },
+    {
       "key": "MAATree",
       "display": "MAATree",
       "reserved": true,
@@ -43,6 +54,17 @@
       "mc_image": "/api/misc/static/project/MAA_SnowBreak.png",
       "icon": "assets/icons/MAA_SnowBreak.png",
       "website": "https://github.com/overflow65537/MAA_SnowBreak"
+    },
+    {
+      "key": "MAK",
+      "display": "MAK - 雪松小助手",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "雪松",
+      "rid": "MAK",
+      "mc_image": "/api/misc/static/project/MAK.webp",
+      "icon": "assets/icons/MAK.png",
+      "website": "https://hollow-yk.github.io/MaaAssistantKedrgame/"
     },
     {
       "key": "MBCCtools",
@@ -87,6 +109,17 @@
       "mc_image": "/api/misc/static/project/MaaJR.png",
       "icon": "assets/icons/MaaJR.png",
       "website": "https://github.com/Saratoga-Official/MRA"
+    },
+    {
+      "key": "maa-verge",
+      "display": "Maa Verge",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "maa-verge",
+      "mc_image": "/api/misc/static/project/maa-verge.webp",
+      "icon": "assets/icons/maa-verge.png",
+      "website": "https://github.com/DeathofBrain/maa-verge"
     },
     {
       "key": "Maa-Assistant-Browndust2",
@@ -142,6 +175,17 @@
       "mc_image": "/api/misc/static/project/MaaDuDuL.png",
       "icon": "assets/icons/MaaDuDuL.png",
       "website": "https://mddl.codax.site/docs/"
+    },
+    {
+      "key": "MaaDxcb3",
+      "display": "MaaDxcb3",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MaaDxcb3",
+      "mc_image": "/api/misc/static/project/MaaDxcb3.webp",
+      "icon": "assets/icons/MaaDxcb3.png",
+      "website": "https://github.com/Halo629/MaaDxcb3"
     },
     {
       "key": "MaaFgo",
@@ -221,6 +265,17 @@
       "website": "https://maalysk.top/"
     },
     {
+      "key": "MaaNOP",
+      "display": "MaaNOP",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MaaNOP",
+      "mc_image": "/api/misc/static/project/MaaNOP.webp",
+      "icon": "assets/icons/MaaNOP.png",
+      "website": "https://github.com/ArcherSore/MaaNOP"
+    },
+    {
       "key": "MaaNTE",
       "display": "MaaNTE",
       "reserved": true,
@@ -230,6 +285,17 @@
       "mc_image": "/api/misc/static/project/MaaNTE.png",
       "icon": "assets/icons/MaaNTE.png",
       "website": "https://github.com/1bananachicken/MaaNTE"
+    },
+    {
+      "key": "MaaNikki",
+      "display": "MaaNikki",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "无限暖暖",
+      "rid": "MaaNikki",
+      "mc_image": "/api/misc/static/project/MaaNikki.webp",
+      "icon": "assets/icons/MaaNikki.png",
+      "website": "https://github.com/architect9331/MaaNikki"
     },
     {
       "key": "MaaPVZ",
@@ -265,6 +331,28 @@
       "website": "https://github.com/DaiMao204/MaaResonance"
     },
     {
+      "key": "MaaSH",
+      "display": "MaaSH",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MaaSH",
+      "mc_image": "/api/misc/static/project/MaaSH.webp",
+      "icon": "assets/icons/MaaSH.png",
+      "website": "https://github.com/LiliiPop/MaaSH"
+    },
+    {
+      "key": "MaaShiningNikki",
+      "display": "MaaShiningNikki",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MaaShiningNikki",
+      "mc_image": "/api/misc/static/project/MaaShiningNikki.webp",
+      "icon": "assets/icons/MaaShiningNikki.png",
+      "website": "https://github.com/7iko-07/MaaShiningNikki"
+    },
+    {
       "key": "MaaStarResonance",
       "display": "MaaStarResonance",
       "reserved": true,
@@ -285,6 +373,17 @@
       "mc_image": "",
       "icon": "assets/icons/MaaVillageConquest.png",
       "website": "https://github.com/kpAjun/MaaVillageConquest"
+    },
+    {
+      "key": "MaaWoA",
+      "display": "MaaWoA",
+      "reserved": true,
+      "ecosystem": "maa",
+      "game": "",
+      "rid": "MaaWoA",
+      "mc_image": "/api/misc/static/project/MaaWoA.webp",
+      "icon": "assets/icons/MaaWoA.png",
+      "website": "https://github.com/huzesama/MaaWoA"
     },
     {
       "key": "MaaYYs",
@@ -351,6 +450,17 @@
       "mc_image": "/api/misc/static/project/Maa_bbb.png",
       "icon": "assets/icons/Maa_bbb.png",
       "website": "https://github.com/miaojiuqing/Maa_bbb"
+    },
+    {
+      "key": "OK-AzurPromilia",
+      "display": "OK-AzurPromilia",
+      "reserved": true,
+      "ecosystem": "ok-script",
+      "game": "",
+      "rid": "OK-AzurPromilia",
+      "mc_image": "/api/misc/static/project/OK-AzurPromilia.webp",
+      "icon": "assets/icons/OK-AzurPromilia.png",
+      "website": "https://github.com/longer-sausage/OK-AzurPromilia"
     },
     {
       "key": "ok-Onmyoji",
@@ -493,6 +603,17 @@
       "website": "https://github.com/Night-stars-1/Auto_Resonance"
     },
     {
+      "key": "AzurPilotLauncher",
+      "display": "AzurPilot",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "AzurPilotLauncher",
+      "mc_image": "/api/misc/static/project/AzurPilotRelease.webp",
+      "icon": "assets/icons/AzurPilotLauncher.png",
+      "website": "https://azurpilot.com/"
+    },
+    {
       "key": "BAAH",
       "display": "BAAH 爱丽丝助手",
       "reserved": true,
@@ -534,7 +655,8 @@
       "rid": "BGI",
       "mc_image": "/api/misc/static/project/BGIv2.png",
       "icon": "assets/icons/BGI.png",
-      "website": "https://bettergi.com/"
+      "website": "https://bettergi.com/",
+      "repo": "babalae/better-genshin-impact"
     },
     {
       "key": "BetterNTE",
@@ -548,6 +670,17 @@
       "website": "https://github.com/BetterAutoFramework/BetterNTE"
     },
     {
+      "key": "Evo",
+      "display": "Evo",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "Apex Legends",
+      "rid": "Evo",
+      "mc_image": "/api/misc/static/project/Evo.webp",
+      "icon": "assets/icons/Evo.png",
+      "website": "https://evotracker.cn/"
+    },
+    {
       "key": "FFmpegFreeUI",
       "display": "FFmpegFreeUI",
       "reserved": true,
@@ -559,6 +692,17 @@
       "website": "https://ffmpegfreeui.top/"
     },
     {
+      "key": "foundation-sunshine",
+      "display": "Foundation Sunshine",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "foundation-sunshine",
+      "mc_image": "/api/misc/static/project/foundation-sunshine.webp",
+      "icon": "assets/icons/foundation-sunshine.png",
+      "website": "https://www.alkaidlab.com/"
+    },
+    {
       "key": "Haiyu",
       "display": "Haiyu",
       "reserved": true,
@@ -568,6 +712,17 @@
       "mc_image": "/api/misc/static/project/Haiyu.png",
       "icon": "assets/icons/Haiyu.png",
       "website": "https://github.com/BlameTwo/Haiyu"
+    },
+    {
+      "key": "HiFine",
+      "display": "HiFine",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "HiFine",
+      "mc_image": "/api/misc/static/project/HiFine.webp",
+      "icon": "assets/icons/HiFine.png",
+      "website": "https://github.com/MistEO/HiFine"
     },
     {
       "key": "IMAO",
@@ -625,6 +780,17 @@
       "website": "https://github.com/NotZoruak/MATR"
     },
     {
+      "key": "MET",
+      "display": "MET 悠久之树小助手",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "悠久之树",
+      "rid": "MET",
+      "mc_image": "/api/misc/static/project/MET.webp",
+      "icon": "assets/icons/MET.png",
+      "website": "https://github.com/Shaw-W/MET"
+    },
+    {
       "key": "MMleo",
       "display": "MMleo",
       "reserved": true,
@@ -680,6 +846,28 @@
       "website": "https://micyou.top/"
     },
     {
+      "key": "ModAVD",
+      "display": "ModAVD（魔改 AVD）",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "ModAVD",
+      "mc_image": "/api/misc/static/project/ModAVD.webp",
+      "icon": "assets/icons/ModAVD.png",
+      "website": "https://github.com/ModAVD/ModAVD"
+    },
+    {
+      "key": "NIKKEAutoScript",
+      "display": "NIKKEAutoScript",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "NIKKEAutoScript",
+      "mc_image": "/api/misc/static/project/NIKKEAutoScript.webp",
+      "icon": "assets/icons/NIKKEAutoScript.png",
+      "website": "https://nkas.megumiss.top/"
+    },
+    {
       "key": "New-ZexNote",
       "display": "New-ZexNote",
       "reserved": true,
@@ -689,6 +877,17 @@
       "mc_image": "/api/misc/static/project/New-ZexNote.webp",
       "icon": "assets/icons/New-ZexNote.png",
       "website": "https://github.com/BaiXiaoTao520/New-ZexNote"
+    },
+    {
+      "key": "NovelAIPromptStudio",
+      "display": "NovelAI Prompt Studio",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "NovelAIPromptStudio",
+      "mc_image": "/api/misc/static/project/NovelAIPromptStudio.webp",
+      "icon": "assets/icons/NovelAIPromptStudio.png",
+      "website": "https://github.com/LBEILC/NovelAIPromptStudio"
     },
     {
       "key": "OEA",
@@ -722,6 +921,17 @@
       "mc_image": "/api/misc/static/project/PCL2-CE.png",
       "icon": "assets/icons/PCL2-CE.png",
       "website": "https://www.pclc.cc/projects/pcl-ce/"
+    },
+    {
+      "key": "Pane",
+      "display": "Pane",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "Pane",
+      "mc_image": "/api/misc/static/project/Pane.webp",
+      "icon": "assets/icons/Pane.png",
+      "website": "https://github.com/LBEILC/Pane"
     },
     {
       "key": "Polymerium",
@@ -790,6 +1000,39 @@
       "website": "https://skihide.xyz/"
     },
     {
+      "key": "TrustNTE",
+      "display": "TrustNTE",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "TrustNTE",
+      "mc_image": "/api/misc/static/project/TrustNTE.webp",
+      "icon": "assets/icons/TrustNTE.png",
+      "website": "https://github.com/TrustNTE/TrustNTE"
+    },
+    {
+      "key": "UndertaleModTool-Genouka",
+      "display": "UndertaleModTool（Genouka 分支）",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "UndertaleModTool-Genouka",
+      "mc_image": "/api/misc/static/project/UndertaleModTool-Genouka.webp",
+      "icon": "assets/icons/UndertaleModTool-Genouka.png",
+      "website": "https://github.com/Genouka/UndertaleModTool"
+    },
+    {
+      "key": "ZexBrowse",
+      "display": "Zevi",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "ZexBrowse",
+      "mc_image": "/api/misc/static/project/ZexBrowse.webp",
+      "icon": "assets/icons/ZexBrowse.png",
+      "website": "https://github.com/BaiXiaoTao520/Zevi"
+    },
+    {
       "key": "March7thAssistant",
       "display": "三月七小助手",
       "reserved": true,
@@ -810,6 +1053,17 @@
       "mc_image": "/api/misc/static/project/OneDragon-ScriptChainer.ico",
       "icon": "assets/icons/OneDragon-ScriptChainer.png",
       "website": "https://one-dragon.com/tools/zh/script_chainer.html"
+    },
+    {
+      "key": "StrongholdAssistant",
+      "display": "卫戍协议助手",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "明日方舟",
+      "rid": "StrongholdAssistant",
+      "mc_image": "/api/misc/static/project/StrongholdAssistant.webp",
+      "icon": "assets/icons/StrongholdAssistant.png",
+      "website": "https://github.com/LBEILC/StrongholdAssistant"
     },
     {
       "key": "NTE-Drive-Calc",
@@ -865,6 +1119,28 @@
       "mc_image": "/api/misc/static/project/floral.webp",
       "icon": "assets/icons/floral.png",
       "website": "https://github.com/Achilng/floral-notepaper"
+    },
+    {
+      "key": "AzurAssistant",
+      "display": "蔚蓝助手",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "蓝色星原：旅谣",
+      "rid": "AzurAssistant",
+      "mc_image": "/api/misc/static/project/AzurAssistant.webp",
+      "icon": "assets/icons/AzurAssistant.png",
+      "website": "https://github.com/1848639272/AzurAssistant"
+    },
+    {
+      "key": "hongxue-stronghold-companion",
+      "display": "鸿雪·卫戍助手",
+      "reserved": true,
+      "ecosystem": "standalone",
+      "game": "",
+      "rid": "hongxue-stronghold-companion",
+      "mc_image": "/api/misc/static/project/hongxue-stronghold-companion.webp",
+      "icon": "assets/icons/hongxue-stronghold-companion.png",
+      "website": "https://github.com/bingyunhe/hongxue-stronghold-companion"
     }
   ]
 }

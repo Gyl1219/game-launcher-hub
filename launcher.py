@@ -73,7 +73,7 @@ from qfluentwidgets import (
 
 # 启动器自身版本（打包版 / 源码版共用）。发新版时只改这一处，
 # 显示在「设置」页页脚，便于报 bug 时说清自己在跑哪个版本。
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 # ===== 应用配置（从 config.json 加载，避免硬编码路径） =====
 # 打包后（PyInstaller）两个目录必须分开算，否则图标全找不到：
@@ -87,6 +87,22 @@ else:
     APP_DIR = RES_DIR = os.path.dirname(os.path.abspath(__file__))
 
 LAUNCHER_DIR = APP_DIR
+
+# ===== 运行报告体系（从 ok-manager 移植，独立模块 launcher_reports/）=====
+# 助手跑完后产出截图 + HTML 报告，出问题能直接看，不用手工翻日志。
+# 模块自己不认识 launcher.py，靠 set_launcher_dir 注入目录（避免循环 import）。
+try:
+    import launcher_reports as _reports
+    _reports.set_launcher_dir(LAUNCHER_DIR)
+except Exception:                                  # 模块缺失时启动器照常工作
+    _reports = None
+
+# 启动器自身的增量更新（update.7z → 退出后替换 → 自动重启）
+try:
+    import selfupdate as _selfupdate
+except Exception:
+    _selfupdate = None
+
 # 图标统一使用 ok-script 官网 project-icons（已缓存到启动器自身 assets 目录），
 # 各 app 的 app.json / working 默认只读展示；「应用到 working 目录」为用户主动授权的写入动作。
 ASSETS_DIR = os.path.join(RES_DIR, "assets")
@@ -2361,6 +2377,25 @@ def report_wish(key):
         pass
 
 
+def report_unwish(key):
+    """「我想要」撤销的匿名上报（kind:'unwish'）：与 report_wish 同开关、同载荷。
+
+    服务端按同一 anon_id+key 幂等撤销（只有投过才减、减到 0 为止、不重复减）。
+    用户没开统计就一条都不发；失败静默，不阻塞点击。
+    """
+    try:
+        if not telemetry_ping_enabled():
+            return
+        _telemetry_post({
+            "v": 1, "app": "game-launcher-hub", "version": APP_VERSION,
+            "anon_id": _anon_id(), "kind": "unwish",
+            "key": str(key)[:64],
+            "ts": int(time.time()),
+        })
+    except Exception:
+        pass
+
+
 def install_excepthook():
     """接管未捕获异常：写本地日志 + （若启用）匿名上报，然后仍走默认行为。"""
     def _hook(etype, value, tb):
@@ -4602,9 +4637,10 @@ def _win_titles_for(pids):
             pid = int(pid_box.value)
             if pid not in want:
                 continue
-            # ② 先验筛：不可见 / 已最小化的窗口不必再去要标题
-            if not _user32.IsWindowVisible(h) or _user32.IsIconic(h):
-                continue
+            # ② 不再按「可见 / 最小化」筛窗口：助手最小化到任务栏或隐藏到托盘时，
+            #    进程仍在跑、主窗口标题仍可读；跳过它们会把「运行中」误判成「没启动」
+            #    （用户实机反馈：缩小/最小化助手窗口后启动器显示未启动）。
+            #    这里只按 pid 归属筛，标题含 key 子串即命中；对无响应窗口有 200ms 上限保护。
             buf = ctypes.create_unicode_buffer(buf_chars)
             got = _PTR_T(0)
             # ③ 带超时+遇挂起立即放弃，最多 200ms/窗口
@@ -4614,9 +4650,13 @@ def _win_titles_for(pids):
                 _SMTO_ABORTIFHUNG | _SMTO_BLOCK, PROC_MSG_TIMEOUT_MS,
                 ctypes.byref(got))
             if ok and got.value:
-                title = (buf.value or "").lower()
+                title = (buf.value or "").strip().lower()
                 if title:
-                    found.setdefault(pid, title)
+                    # 同一个 pid 通常有多个窗口（主窗口 + 隐藏的托盘/标题栏助手窗口）。
+                    # 必须把所有窗口标题拼起来，不能只留第一个——最小化时先枚举到的
+                    # 隐藏窗口标题（如 _q_titlebar / QTrayIconMessageWindow）会盖住主
+                    # 窗口标题，导致「运行中」被误判成「没启动」。
+                    found[pid] = (found.get(pid, "") + " " + title).strip()
         except Exception:
             continue
     return found
@@ -5306,19 +5346,33 @@ class SelfUpdateWorker(QThread):
 
     @staticmethod
     def _to_dict(r, tag, pre):
-        """取出下载所需的 exe 资产信息（认 .exe，跳过 .blockmap 等附属文件）。"""
+        """取出下载所需的资产信息。
+
+        优先认增量更新包（-update.7z），其次整包（-full.7z / -full.zip），
+        最后回退旧的单文件 exe——三种都记下来，由 UI 决定走哪条。
+        """
         url, size = "", 0
-        for a in r.get("assets") or []:
-            name = (a.get("name") or "").lower()
-            if name.endswith(".exe"):
-                url = a.get("browser_download_url") or ""
-                try:
-                    size = int(a.get("size") or 0)
-                except Exception:
-                    size = 0
-                break
+        picked = {"update": None, "full": None, "exe": None}
+        try:
+            picked = _selfupdate.pick_assets(r.get("assets") or [])
+        except Exception:
+            picked = {"update": None, "full": None, "exe": None}
+        chosen = picked.get("update") or picked.get("full")
+        if chosen is None:
+            for a in r.get("assets") or []:
+                name = (a.get("name") or "").lower()
+                if name.endswith(".exe"):
+                    chosen = a
+                    break
+        if chosen is not None:
+            url = chosen.get("browser_download_url") or ""
+            try:
+                size = int(chosen.get("size") or 0)
+            except Exception:
+                size = 0
         return {"latest": tag, "prerelease": pre,
-                "body": r.get("body") or "", "url": url, "size": size}
+                "body": r.get("body") or "", "url": url, "size": size,
+                "assets": r.get("assets") or []}
 
 
 class LiteReleaseCheckWorker(QThread):
@@ -6008,8 +6062,14 @@ def runas(exe, args_list, cwd):
     return ret > 32
 
 
-def run_exe(parent, exe, args=None, cwd=None, need_admin=False, show_errors=True):
-    """运行程序：普通方式失败(740)或 need_admin=True 时用 runas 提权。"""
+def run_exe(parent, exe, args=None, cwd=None, need_admin=False, show_errors=True,
+            out=None):
+    """运行程序：普通方式失败(740)或 need_admin=True 时用 runas 提权。
+
+    out 不为空时，把 Popen 对象塞进去（out 是 list）——运行报告需要 pid 才能
+    跟踪进程退出码。提权那条路（runas / ShellExecute）拿不到句柄，
+    此时 out 为空，监控退化为只看画面与日志。
+    """
     if not os.path.isfile(exe):
         if show_errors:
             QMessageBox.critical(parent, "失败", f"找不到可执行文件：\n{exe}")
@@ -6023,9 +6083,14 @@ def run_exe(parent, exe, args=None, cwd=None, need_admin=False, show_errors=True
         # 依赖从父进程继承的句柄映射 ICU 数据，DETACHED_PROCESS 会切断该句柄继承，
         # 导致启动即报 "Invalid file descriptor to ICU data received" 后直接退出。
         # 父进程是 pythonw（无控制台），不传该标志也不会闪黑窗。
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [exe] + args, cwd=cwd, shell=False,
         )
+        if out is not None:
+            try:
+                out.append(proc)
+            except Exception:
+                pass
         return True
     except OSError as e:
         if getattr(e, "winerror", None) == 740 or "740" in str(e):
@@ -6077,6 +6142,7 @@ class AppCard(CardWidget):
         self._version_fetcher = None
         self._version_notes_list = None  # 原启动器返回的 [{version, update_note}]（同源）
         self.game_found_path = ""        # 本地游戏本体扫描结果（""=未检测到）
+        self._run_monitor = None         # 运行监控（产运行报告用），见 _start_run_monitor
 
         # 静态骨架
         root = QVBoxLayout(self)
@@ -6576,6 +6642,12 @@ class AppCard(CardWidget):
         a_open.setEnabled(inst)
         menu.addAction(a_open)
 
+        # 运行报告：最近一次运行的截图 + HTML 报告（没有就禁用）
+        a_rep = Action(FluentIcon.DOCUMENT, "运行报告")
+        a_rep.triggered.connect(self._open_run_report)
+        a_rep.setEnabled(self._latest_report_dir() is not None)
+        menu.addAction(a_rep)
+
         menu.addSeparator()
 
         a_un = Action(FluentIcon.DELETE, "卸载")
@@ -6596,6 +6668,60 @@ class AppCard(CardWidget):
         else:
             QMessageBox.information(self, "浏览安装位置",
                                     "未找到安装目录（可能尚未安装）。")
+
+    def _latest_report_dir(self):
+        """最近一次运行报告所在目录；没有返回 None。
+
+        先查历史索引；索引里没有就**扫磁盘**找 logs/reports/<key>/ 下最新的
+        时间戳目录——助手还在跑时报告目录已经建好了，只是历史还没写进去。
+        """
+        if _reports is None:
+            return None
+        key = self.app.get("key", "")
+        try:
+            entry = _reports.latest_run(key)
+            if entry:
+                d = entry.get("report_dir") or ""
+                if d and os.path.isfile(os.path.join(d, "report.html")):
+                    return d
+        except Exception:
+            pass
+        # 兜底：扫磁盘
+        try:
+            root = os.path.join(LAUNCHER_DIR, "logs", "reports", key)
+            if not os.path.isdir(root):
+                return None
+            best, best_t = None, 0.0
+            for name in os.listdir(root):
+                d = os.path.join(root, name)
+                if not os.path.isdir(d):
+                    continue
+                try:
+                    t = os.path.getmtime(d)
+                except OSError:
+                    continue
+                if t > best_t:
+                    best, best_t = d, t
+            if best and os.path.isfile(os.path.join(best, "report.html")):
+                return best
+            if best:
+                return best          # 目录在、报告还没写（助手还在跑）
+        except Exception:
+            pass
+        return None
+
+    def _open_run_report(self):
+        """打开最近一次运行报告的 HTML。"""
+        d = self._latest_report_dir()
+        if not d:
+            QMessageBox.information(self, "运行报告",
+                                    "还没有运行报告。启动一次助手后就会生成。")
+            return
+        try:
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(os.path.join(d, "report.html")))
+        except Exception:
+            QMessageBox.information(self, "运行报告", str(d))
 
     def _create_desktop_shortcut(self):
         exe = self.app.get("exe", "") or ""
@@ -9000,6 +9126,15 @@ class AppCard(CardWidget):
             except Exception:
                 pass
             return
+        # 已经在跑就别再起一个：助手有单实例锁，第二个实例会秒退（退出码 1），
+        # 运行报告还会把那个退出码误判成「失败」。这里直接提示，不重复启动。
+        try:
+            if self._is_process_running():
+                self.status_label.setText("已在运行")
+                QTimer.singleShot(5000, lambda: self.status_label.setText(""))
+                return
+        except Exception:
+            pass
         # 启动计数（「我的使用」榜的数据源）：纯本地统计，失败静默，绝不影响启动
         try:
             record_launch(app.get("key", ""))
@@ -9014,11 +9149,13 @@ class AppCard(CardWidget):
                     f"找不到程序：\n{exe or '（未配置 exe 路径）'}",
                 )
                 return
+            proc_holder = []
             ok = run_exe(self.window(), exe, cwd=os.path.dirname(exe) or None,
-                         need_admin=False, show_errors=True)
+                         need_admin=False, show_errors=True, out=proc_holder)
             if ok:
                 self.status_label.setText("已发起启动（等待窗口出现）")
                 QTimer.singleShot(5000, lambda: self.status_label.setText(""))
+                self._start_run_monitor(proc_holder, app)
             return
 
         main_script = (self.profile or {}).get("main_script", "main.py")
@@ -9040,15 +9177,85 @@ class AppCard(CardWidget):
             return
 
         # CWD=working：保证相对 import 与日志落点正确
+        proc_holder = []
         ok = run_exe(
             self.window(), pythonw,
             args=[main_path], cwd=app["working"],
-            need_admin=admin, show_errors=True,
+            need_admin=admin, show_errors=True, out=proc_holder,
         )
         if ok:
             self.status_label.setText("已发起启动（等待窗口出现）")
             # 5 秒后清空，避免与徽章长期 1:1 复读"运行中"造成信息冗余
             QTimer.singleShot(5000, lambda: self.status_label.setText(""))
+            self._start_run_monitor(proc_holder, app)
+
+    # ===== 运行报告：助手跑完产出截图 + HTML 报告 =====
+    def _start_run_monitor(self, proc_holder, app):
+        """挂运行监控（截图 + 卡死判定 + HTML 报告）。
+
+        任何异常都静默：报告是加分项，绝不能影响助手正常启动。
+        """
+        if _reports is None:
+            return
+        try:
+            proc = proc_holder[0] if proc_holder else None
+            if proc is None:
+                return          # 提权启动（runas）拿不到句柄，只做画面/日志判定
+            key = app.get("key", "")
+            working = app.get("working", "") or ""
+            logs = []
+            try:
+                ldir = os.path.join(working, "logs")
+                if os.path.isdir(ldir):
+                    logs = [os.path.join(ldir, n) for n in os.listdir(ldir)
+                            if n.lower().endswith(".log")]
+            except Exception:
+                logs = []
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            report_dir = _reports.report_dir_for(key, stamp=stamp)
+            frames_dir = os.path.join(report_dir, "frames")
+            rec = _reports.FrameRecorder(frames_dir=frames_dir)
+            mon = _reports.RunMonitor(key, parent=self)
+            mon.on_finished = (lambda outcome, detail, summary:
+                              self._on_run_finished(app, outcome, detail,
+                                                   summary, report_dir))
+            mon.start_run(pid=proc.pid, log_files=logs, frames_dir=frames_dir,
+                          recorder=rec, proc=proc)
+            self._run_monitor = mon      # 保引用，别被 GC 掉
+        except Exception:
+            pass
+
+    def _on_run_finished(self, app, outcome, detail, summary, report_dir):
+        """监控结束：写 HTML 报告 + 记历史。失败静默。"""
+        try:
+            if _reports is None:
+                return
+            key = app.get("key", "")
+            display = app.get("display", key)
+            report = _reports.RunReport(
+                key=key, display=display, outcome=outcome, detail=detail,
+                duration=summary.get("duration", 0.0),
+                started_at=summary.get("started_at", 0.0),
+                ended_at=summary.get("ended_at", 0.0),
+                exit_code=summary.get("exit_code"),
+                frames=summary.get("frames") or [],
+                errors=summary.get("errors") or [],
+            )
+            _reports.write_report(report, report_dir)
+            _reports.record_run({
+                "key": key,
+                "display": display,
+                "outcome": outcome,
+                "detail": detail[:300],
+                "duration": summary.get("duration", 0.0),
+                "started_at": summary.get("started_at", 0.0),
+                "ended_at": summary.get("ended_at", 0.0),
+                "exit_code": summary.get("exit_code"),
+                "report_dir": report_dir,
+            })
+            _reports.prune_history()
+        except Exception:
+            pass
 
     # ===== 动作：安装（从 GitHub Releases 下 win32.zip 就地解压，免管理员、不写注册表） =====
     def _ilog(self, msg):
@@ -10370,7 +10577,7 @@ class PosterWorker(QThread):
 #   POST /api/core/close             真正退出进程（监督模式下恒为非 dev 模式）
 
 AUTO_MAS_KEY = "auto-mas"
-AUTO_MAS_EXPECTED_VERSION = "5.6.2"
+AUTO_MAS_EXPECTED_VERSION = "5.9.0"
 AUTO_MAS_HEALTH_PROTOCOL = 1
 AUTO_MAS_HEALTH_MAX_BYTES = 64 * 1024      # 响应体上限，超过即视为异常
 AUTO_MAS_CLOSE_TIMEOUT_SEC = 15            # close 后等待自然退出的秒数
@@ -10725,6 +10932,208 @@ class ServiceWorker(QThread):
         self._close_job()
 
 
+# ===== TapTap 当前版本宣传图（轮播用）=====
+# 给正式助手配 taptap_id，后台按商店 update_date 拉当前 banner 主图，缓存到
+# .cache/posters/<key>-tt.jpg；商店更新（update_date 变）就换新图。拉不到回落
+# config 里手配的 poster，再不行走渐变。
+_TT_XUA = "V=1&PN=WebApp&LANG=zh_CN&VN_CODE=102&LOC=CN&PLT=PC&DS=Android"
+_TT_TTL = 6 * 3600
+
+
+def _tt_meta_path():
+    return os.path.join(_cache_dir(), "taptap_meta.json")
+
+
+def _tt_poster_path(key):
+    return os.path.join(_poster_dir(), "%s-tt.jpg" % (key or "x"))
+
+
+def _taptap_detail(app_id):
+    """拉 TapTap 应用详情（banner/whatsnew/update_date）。失败返回 None。"""
+    aid = str(app_id or "").strip()
+    if not aid:
+        return None
+    try:
+        url = "https://www.taptap.cn/webapiv2/app/v2/detail-by-id/%s" % aid
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0", "X-UA": _TT_XUA,
+            "Referer": "https://www.taptap.cn/"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        data = d.get("data") if isinstance(d, dict) else None
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _sync_taptap_posters(apps):
+    """按 taptap_id 更新各助手当前 banner 图；返回是否有更新。"""
+    meta = _load_json(_tt_meta_path())
+    if not isinstance(meta, dict):
+        meta = {}
+    now = time.time()
+    changed = False
+    for app in (apps or []):
+        if not isinstance(app, dict) or app.get("reserved"):
+            continue
+        tid = str(app.get("taptap_id") or "").strip()
+        if not tid:
+            continue
+        key = app.get("key", "") or tid
+        prev = meta.get(key) if isinstance(meta.get(key), dict) else {}
+        if now - float(prev.get("fetched_at") or 0) < _TT_TTL \
+                and os.path.exists(_tt_poster_path(key)):
+            continue
+        data = _taptap_detail(tid)
+        if not data:
+            meta[key] = {"update_date": prev.get("update_date"), "fetched_at": now}
+            continue
+        upd = str(data.get("update_date") or "")
+        if upd and upd == str(prev.get("update_date") or "") \
+                and os.path.exists(_tt_poster_path(key)):
+            meta[key] = {"update_date": upd, "fetched_at": now}
+            continue
+        banner = data.get("banner") or {}
+        img = ""
+        if isinstance(banner, dict):
+            img = (banner.get("original_url") or banner.get("large_url")
+                   or banner.get("url") or "")
+        ok = False
+        if img:
+            try:
+                req = urllib.request.Request(img, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    raw = r.read()
+                if raw and len(raw) >= 1000:
+                    os.makedirs(_poster_dir(), exist_ok=True)
+                    with open(_tt_poster_path(key), "wb") as f:
+                        f.write(raw)
+                    ok = True
+            except Exception:
+                pass
+        meta[key] = {"update_date": upd, "fetched_at": now}
+        if ok:
+            changed = True
+    try:
+        _save_json(_tt_meta_path(), meta)
+    except Exception:
+        pass
+    return changed
+
+
+# ===== SRA 当前版本活动/版本图（轮播优先图源）=====
+# 第三方公开源 starrailassistant.top/api/v1/activity/<game>.json，返回
+# {version, versionName, startTime, endTime, cover, activities[]}；按 version
+# 变就换图。覆盖主流游戏（原神/星铁/绝区零/鸣潮/异环/终末地/明日方舟/碧蓝档案/
+# 战双/无限暖暖等）。SRA 没有的游戏回落 TapTap，再回落 config poster。
+_SRA_ACTIVITY_BASE = "https://starrailassistant.top/api/v1/activity"
+_SRA_TTL = 6 * 3600
+
+
+def _sra_meta_path():
+    return os.path.join(_cache_dir(), "sra_meta.json")
+
+
+def _sra_poster_path(key):
+    return os.path.join(_poster_dir(), "%s-sra.jpg" % (key or "x"))
+
+
+def _fetch_sra_activity(code):
+    code = str(code or "").strip()
+    if not code:
+        return None
+    try:
+        url = "%s/%s.json" % (_SRA_ACTIVITY_BASE, code)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+def _sync_sra_posters(apps):
+    meta = _load_json(_sra_meta_path())
+    if not isinstance(meta, dict):
+        meta = {}
+    now = time.time()
+    changed = False
+    for app in (apps or []):
+        if not isinstance(app, dict) or app.get("reserved"):
+            continue
+        code = str(app.get("sra_game") or "").strip()
+        if not code:
+            continue
+        key = app.get("key", "") or code
+        prev = meta.get(key) if isinstance(meta.get(key), dict) else {}
+        if now - float(prev.get("fetched_at") or 0) < _SRA_TTL \
+                and os.path.exists(_sra_poster_path(key)):
+            continue
+        d = _fetch_sra_activity(code)
+        if not d:
+            meta[key] = {"version": prev.get("version"), "fetched_at": now}
+            continue
+        ver = str(d.get("version") or "")
+        vname = str(d.get("versionName") or "")
+        if ver and ver == str(prev.get("version") or "") \
+                and os.path.exists(_sra_poster_path(key)):
+            meta[key] = {"version": ver, "version_name": vname, "fetched_at": now}
+            continue
+        img = str(d.get("cover") or "")
+        ok = False
+        if img:
+            try:
+                req = urllib.request.Request(img, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    raw = r.read()
+                if raw and len(raw) >= 1000:
+                    os.makedirs(_poster_dir(), exist_ok=True)
+                    with open(_sra_poster_path(key), "wb") as f:
+                        f.write(raw)
+                    ok = True
+            except Exception:
+                pass
+        meta[key] = {"version": ver, "version_name": vname, "fetched_at": now}
+        if ok:
+            changed = True
+    try:
+        _save_json(_sra_meta_path(), meta)
+    except Exception:
+        pass
+    return changed
+
+
+def _poster_usable(path):
+    """文件存在且宽度 >= _POSTER_MIN_W（够当横幅背景）才算可用。"""
+    try:
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            pm = QPixmap(path)
+            return (not pm.isNull()) and pm.width() >= _POSTER_MIN_W
+    except Exception:
+        pass
+    return False
+
+
+def _banner_poster_for(app):
+    """轮播用图三级兜底：SRA 当前版本 cover -> TapTap 商店图 -> config poster。
+
+    每级都要求宽度够（>= _POSTER_MIN_W），太小的图（如 768 宽的 SRA 小图）跳过、
+    落到下一级，避免 _BannerSlide 拒用后退成黑底。
+    """
+    if not isinstance(app, dict):
+        return ""
+    key = app.get("key", "")
+    if str(app.get("sra_game") or "").strip():
+        p = _sra_poster_path(key)
+        if _poster_usable(p):
+            return p
+    if str(app.get("taptap_id") or "").strip():
+        p = _tt_poster_path(key)
+        if _poster_usable(p):
+            return p
+    return poster_for(key, app.get("poster", ""))
+
+
 def build_banner_slides(apps, cards, max_slides=6):
     """按本地状态构造轮播条目：可更新 > 未安装 > 启动器自身发版。
 
@@ -10746,7 +11155,7 @@ def build_banner_slides(apps, cards, max_slides=6):
             continue
         name = app.get("display", key)
         # 海报：本地缓存可用才带，否则留空（横幅回落纯色渐变）
-        poster = poster_for(key, app.get("poster", ""))
+        poster = _banner_poster_for(app)
         if snap.get("has_update"):
             ver = _banner_newer_version(snap.get("badge", ""))
             slides.append({
@@ -10804,6 +11213,214 @@ def _blur_pixmap(pm, radius=20):
         return out if not out.isNull() else pm
     except Exception:
         return pm
+
+
+# ===== 动效基础（参考 Meta Astryx 的 motion 规范，Qt 版）=====
+def _reduce_motion():
+    """系统「显示动画」关闭时返回 True（无障碍：减少动态效果）。"""
+    try:
+        import ctypes
+        enabled = ctypes.c_int(1)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x1042, 0, ctypes.byref(enabled), 0)  # SPI_GETCLIENTAREAANIMATION
+        if ok:
+            return not bool(enabled.value)
+    except Exception:
+        pass
+    return False
+
+
+class _Motion(object):
+    """时长 + 缓动 token（曲线抄 magpie：cubic-bezier(.23,1,.32,1) ≈ OutQuint）。
+
+    小反馈快、大面板慢；入场/位移用利落的减速曲线，退场加速；全程无过冲。
+    """
+    FAST = 130      # 按压/悬停等本地反馈
+    MEDIUM = 200    # 弹层/切换等中等变化
+    SLOW = 300      # 入场/展开/大面板
+
+    @staticmethod
+    def ease(kind):
+        from PySide6.QtCore import QEasingCurve
+        return {"entrance": QEasingCurve.Type.OutQuint,
+                "move": QEasingCurve.Type.OutQuint,
+                "exit": QEasingCurve.Type.InCubic}.get(
+                    kind, QEasingCurve.Type.OutQuint)
+
+
+_MOTION = _Motion
+
+
+def _motion_allowed():
+    return not _reduce_motion()
+
+
+def _fade_widget(w, dur_ms=200, start=0.0, end=1.0, delay_ms=0):
+    """给控件做一次透明度淡入（Qt 版）。关闭动画/离屏/减少动效时跳过。
+
+    延迟用「暂停 + 动画」的顺序组，整组挂在控件 w 上：控件若被删（榜单重建），
+    整组随之销毁，不会出现「动画对象已删除还去 start」的崩溃。
+    """
+    if w is None or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    if not _motion_allowed():
+        return
+    try:
+        from PySide6.QtWidgets import QGraphicsOpacityEffect
+        from PySide6.QtCore import (QPropertyAnimation, QAbstractAnimation,
+                                    QSequentialAnimationGroup)
+        eff = QGraphicsOpacityEffect(w)
+        eff.setOpacity(float(start))
+        w.setGraphicsEffect(eff)
+        anim = QPropertyAnimation(eff, b"opacity")
+        anim.setDuration(int(dur_ms))
+        anim.setStartValue(float(start))
+        anim.setEndValue(float(end))
+        anim.setEasingCurve(_MOTION.ease("entrance"))
+
+        def _done():
+            try:
+                w.setGraphicsEffect(None)
+            except Exception:
+                pass
+
+        anim.finished.connect(_done)
+        if delay_ms and delay_ms > 0:
+            grp = QSequentialAnimationGroup(w)
+            grp.addPause(int(delay_ms))   # addPause 收的是毫秒数（int），不是 QPauseAnimation
+            grp.addAnimation(anim)
+            setattr(w, "_motion_group", grp)  # 保引用；随 w 生命周期
+            grp.start(QAbstractAnimation.DeleteWhenStopped)
+        else:
+            setattr(w, "_motion_anim", anim)  # 保引用防被回收
+            anim.start(QAbstractAnimation.DeleteWhenStopped)
+    except Exception:
+        # 任何意外都别让控件卡在透明的 0 透明度上
+        try:
+            w.setGraphicsEffect(None)
+        except Exception:
+            pass
+
+
+_PRESS_OVERLAYS = []
+
+
+class _PressFeedback(QObject):
+    """按下时在被按表面叠一层很淡的遮罩（松开/离开消失），禁用态不响应。"""
+
+    def __init__(self, target):
+        super().__init__(target)
+        self._t = target
+        self._ov = None
+        try:
+            from PySide6.QtWidgets import QWidget
+            ov = QWidget(target)
+            ov.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            ov.setObjectName("pressOverlay")
+            ov.setStyleSheet("#pressOverlay{background-color:rgba(255,255,255,0.10);"
+                             "border-radius:6px;}")
+            ov.hide()
+            self._ov = ov
+        except Exception:
+            self._ov = None
+        try:
+            target.installEventFilter(self)
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, ev):
+        try:
+            t = ev.type()
+            if t == QEvent.Type.Resize and self._ov is not None:
+                self._ov.setGeometry(obj.rect())
+            elif t == QEvent.Type.MouseButtonPress and ev.button() == Qt.LeftButton:
+                if self._ov is not None and obj.isEnabled():
+                    self._ov.setGeometry(obj.rect())
+                    self._ov.show()
+                    self._ov.raise_()
+            elif t in (QEvent.Type.MouseButtonRelease, QEvent.Type.Leave,
+                       QEvent.Type.Hide):
+                if self._ov is not None:
+                    self._ov.hide()
+        except Exception:
+            pass
+        return False
+
+
+def _install_press_feedback(widget):
+    try:
+        _PRESS_OVERLAYS.append(_PressFeedback(widget))
+    except Exception:
+        pass
+
+
+class _Skeleton(QWidget):
+    """加载态骨架：几条圆角占位条 + 横扫高光（reduced-motion/离屏时静止）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._phase = 0.0
+        self.setMinimumHeight(70)
+        self._timer = None
+
+    def showEvent(self, e):
+        self._maybe_start()
+        super().showEvent(e)
+
+    def hideEvent(self, e):
+        try:
+            if self._timer is not None:
+                self._timer.stop()
+                self._timer = None
+        except Exception:
+            pass
+        super().hideEvent(e)
+
+    def _maybe_start(self):
+        if self._timer is not None:
+            return
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not _motion_allowed():
+            return
+        try:
+            from PySide6.QtCore import QTimer
+            self._timer = QTimer(self)
+            self._timer.setInterval(40)
+            self._timer.timeout.connect(self._tick)
+            self._timer.start()
+        except Exception:
+            self._timer = None
+
+    def _tick(self):
+        self._phase = (self._phase + 0.05) % 1.0
+        self.update()
+
+    def paintEvent(self, e):
+        try:
+            from PySide6.QtGui import QPainter, QColor, QLinearGradient
+            p = QPainter(self)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            w = max(1, self.width())
+            base = QColor(255, 255, 255, 20)
+            hi = QColor(255, 255, 255, 60)
+            y, bh, gap = 4, 12, 8
+            for r in (1.0, 0.86, 0.7, 0.52):
+                bw = max(6, int((w - 8) * r))
+                p.setPen(Qt.NoPen)
+                p.setBrush(base)
+                p.drawRoundedRect(2, y, bw, bh, 6, 6)
+                g = QLinearGradient(0, 0, bw, 0)
+                s = self._phase
+                g.setColorAt(0.0, QColor(255, 255, 255, 0))
+                g.setColorAt(min(1.0, max(0.0, s - 0.12)), QColor(255, 255, 255, 0))
+                g.setColorAt(min(1.0, max(0.0, s)), hi)
+                g.setColorAt(min(1.0, s + 0.12), QColor(255, 255, 255, 0))
+                g.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.setBrush(g)
+                p.drawRoundedRect(2, y, bw, bh, 6, 6)
+                y += bh + gap
+            p.end()
+        except Exception:
+            pass
 
 
 class _BannerSlide(QWidget):
@@ -11084,6 +11701,12 @@ class BannerCarousel(QWidget):
         self._index = idx % len(self._slides)
         self.stack.setCurrentIndex(self._index)
         self._update_dots()
+        try:
+            cur = self.stack.currentWidget()
+            if cur is not None:
+                _fade_widget(cur, _MOTION.MEDIUM, 0.0, 1.0)  # 切换淡入
+        except Exception:
+            pass
         if self.timer.isActive():
             self.timer.start(self.INTERVAL_MS)
 
@@ -11222,6 +11845,36 @@ def record_wish(key):
     # 匿名汇总给开发者当适配优先级参考；没开遥测就是空操作
     try:
         report_wish(key)
+    except Exception:
+        pass
+
+
+def unrecord_wish(key):
+    """撤销一票：本机计数 -1（下限 0，不为负），并清除本机已投标记。
+
+    任何异常都静默，不阻塞 UI。与 record_wish 对称，不改变 record_wish 本身行为。
+    """
+    if not key:
+        return
+    try:
+        counts = _load_json(_wish_counts_path())
+        try:
+            cur = int(counts.get(key, 0))
+        except Exception:
+            cur = 0
+        counts[key] = max(0, cur - 1)
+        _save_json(_wish_counts_path(), counts)
+    except Exception:
+        pass
+    try:
+        voted = _load_json(_wish_voted_path())
+        voted[key] = False
+        _save_json(_wish_voted_path(), voted)
+    except Exception:
+        pass
+    # 匿名汇总同样回落；没开遥测就是空操作，服务端按 anon_id+key 幂等撤销
+    try:
+        report_unwish(key)
     except Exception:
         pass
 
@@ -11407,6 +12060,51 @@ class WishTotalsWorker(QThread):
                 self.totals_ok.emit(wishes)
         except Exception:
             pass   # 拉不到就继续用本地计数（或上次缓存），绝不为这个弹窗
+
+
+class WishSyncWorker(QThread):
+    """投票/取消后立刻同步一次：先补发同构事件，再重拉全网汇总。
+
+    与 WishTotalsWorker 的区别：多一步「同步」telemetry_send 一条 kind='wish'/'
+    unwish' 的 payload（服务端幂等，重复发送无害），把刚发生的投票/取消先推到
+    服务端，再 GET /wish/totals，尽量让本次改动立刻反映到全网数字上。
+    telemetry 不可用或任何异常 → 静默，不影响界面。
+    """
+
+    totals_ok = Signal(dict)
+
+    def __init__(self, key, kind, parent=None):
+        super().__init__(parent)
+        self._key = str(key or "")
+        self._kind = "unwish" if str(kind) == "unwish" else "wish"
+
+    def run(self):
+        try:
+            if not _wish_totals_url() or not telemetry_enabled():
+                return
+            # 1) 同步补发本次事件（与 report_wish / report_unwish 同构）
+            try:
+                telemetry_send({
+                    "v": 1, "app": "game-launcher-hub", "version": APP_VERSION,
+                    "anon_id": _anon_id(), "kind": self._kind,
+                    "key": self._key[:64],
+                    "ts": int(time.time()),
+                })
+            except Exception:
+                pass
+            # 2) 重拉全网汇总
+            url = _wish_totals_url()
+            if not url:
+                return
+            status, text = _wish_totals_http_get(url)
+            if status != 200:
+                return
+            wishes = parse_wish_totals(text)
+            if wishes:
+                _save_wish_totals(wishes)
+                self.totals_ok.emit(wishes)
+        except Exception:
+            pass
 
 
 def _parse_last_page(link_header):
@@ -11670,10 +12368,15 @@ def _catalog_repos(reserved_apps, wish_counts):
         items = [a for a in (reserved_apps or []) if isinstance(a, dict)]
     for a in items:
         key = a.get("key", "")
-        m = _GITHUB_URL_RE.search(str(a.get("website") or ""))
-        if not key or not m:
+        if not key:
             continue
-        repo = "%s/%s" % (m.group(1), m.group(2).rstrip("/"))
+        # 优先用条目里显式声明的仓库（官网不是 GitHub 的如 BetterGI，或想覆盖的）。
+        repo = str(a.get("repo") or a.get("github_repo") or "").strip().rstrip("/")
+        if not repo:
+            m = _GITHUB_URL_RE.search(str(a.get("website") or ""))
+            if not m:
+                continue
+            repo = "%s/%s" % (m.group(1), m.group(2).rstrip("/"))
         if repo.endswith(".git"):
             repo = repo[:-4]
         if repo not in seen:
@@ -11835,6 +12538,12 @@ class GitHubStatsWorker(QThread):
 
     done = Signal(dict)
 
+    def __init__(self, repos_map=None, parent=None):
+        super().__init__(parent)
+        # repos_map: {key: repo}；默认只官方 6 个。配了 GitHub 令牌时由调用方传入
+        # 全目录（官方 + 预约），才能把 BetterGI 这类预约项目的星标也拉进来。
+        self._repos_map = dict(repos_map) if repos_map else dict(_GITHUB_REPOS)
+
     def run(self):
         from datetime import datetime, timedelta, timezone
         now = time.time()
@@ -11851,7 +12560,7 @@ class GitHubStatsWorker(QThread):
         since = (datetime.now(timezone.utc) - timedelta(days=30)).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
         any_ok = False
-        for key, repo in _GITHUB_REPOS.items():
+        for key, repo in self._repos_map.items():
             stars = commits = None
             try:
                 code, _h, body = _github_fetch(
@@ -12251,6 +12960,9 @@ class RankBoard(QWidget):
         self.empty_lbl = CaptionLabel("暂无数据")
         self.empty_lbl.setVisible(False)
         rows_lay.addWidget(self.empty_lbl)
+        self._skel = _Skeleton(rows_holder)
+        self._skel.setVisible(False)
+        rows_lay.addWidget(self._skel)
         rows_lay.addStretch(1)
         self._rows_scroll.setWidget(rows_holder)
         root.addWidget(self._rows_scroll, stretch=1)
@@ -12277,11 +12989,25 @@ class RankBoard(QWidget):
         # 占位文案要记住：apply_scale 的重渲染走 _render() 无参调用，
         # 不记住的话自定义占位（"虚位以待"/"数据收集中"）会被打回默认
         self._placeholder = placeholder
+        _sig = tuple((k, m) for k, m in rows) if rows else ()
+        _changed = (_sig != getattr(self, "_rows_sig", None))
+        self._rows_sig = _sig
         self._rows = []
         for key, metric in rows:
             name, icon = self._apps_by_key.get(key, (key, ""))
             self._rows.append((key, name, icon, metric))
         self._render(placeholder)
+        if _changed:
+            # 榜单数据变化：逐行淡入（抄 magpie 的 stagger，展开更有层次）
+            try:
+                n = min(self.rows_box.count(), 12)
+                for i in range(n):
+                    it = self.rows_box.itemAt(i)
+                    w = it.widget() if it is not None else None
+                    if w is not None:
+                        _fade_widget(w, _MOTION.MEDIUM, 0.0, 1.0, delay_ms=i * 16)
+            except Exception:
+                pass
 
     def _render(self, placeholder=None):
         if placeholder is None:
@@ -12299,8 +13025,18 @@ class RankBoard(QWidget):
         if not shown:
             self.empty_lbl.setText(placeholder)
             self.empty_lbl.setVisible(True)
+            try:
+                # 仅「暂无数据/网络受限」这种加载/空态显示骨架；"虚位以待"等自定义占位不显示
+                self._skel.setVisible(("网络受限" in (placeholder or ""))
+                                      or placeholder == "暂无数据")
+            except Exception:
+                pass
             return
         self.empty_lbl.setVisible(False)
+        try:
+            self._skel.setVisible(False)
+        except Exception:
+            pass
         medals = ("#BA7517", "#888780", "#993C1D")
         s = self._s
         iw = max(26, int(round(24 * s)))       # 头像放大（用户定稿，原 18~20 太小）
@@ -12432,11 +13168,14 @@ class RankRail(QWidget):
         h = QHBoxLayout(inner)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(12)
-        self.board_activity = RankBoard(self._apps_by_key)
-        self.board_stars = RankBoard(self._apps_by_key)
-        self.board_usage = RankBoard(self._apps_by_key)
+        # 四块全目录榜（活跃/星标/使用/下载）用「官方 + 预约」合并映射，
+        # 否则预约条目（如 BetterGI）查不到显示名与图标，会显示成裸 key、没图标。
+        combined = {**self._apps_by_key, **self._reserved_by_key}
+        self.board_activity = RankBoard(combined)
+        self.board_stars = RankBoard(combined)
+        self.board_usage = RankBoard(combined)
         # 下载榜：各仓库 release 资产的累计下载量（公开数据，与活跃/星标同一条管线）
-        self.board_downloads = RankBoard(self._apps_by_key)
+        self.board_downloads = RankBoard(combined)
         # 预约榜：谁被要得多就先适配谁。还没人投时占位（不是"暂无数据"的错愕感）
         self.board_wish = RankBoard(self._reserved_by_key)
         self.board_wish.expanded_limit = 12
@@ -12474,6 +13213,19 @@ class RankRail(QWidget):
     def _names(self):
         """key -> (显示名, 图标)：官方 + 预约合并映射（星标/活跃榜全目录用）。"""
         return {**self._apps_by_key, **self._reserved_by_key}
+
+    def set_reserved(self, apps):
+        """自动同步后更新预约映射，并刷新四块全目录榜的名字/图标查找表。"""
+        self._reserved_by_key = {}
+        for a in (apps or []):
+            k = a.get("key", "")
+            if k:
+                self._reserved_by_key[k] = (a.get("display", k), a.get("icon", ""))
+        combined = {**self._apps_by_key, **self._reserved_by_key}
+        for b in (self.board_activity, self.board_stars,
+                  self.board_usage, self.board_downloads):
+            b._apps_by_key = combined
+        self.board_wish._apps_by_key = dict(self._reserved_by_key)
 
     def set_wish_rows(self, counts):
         """预约榜：counts 为 {key: 合并票数}；只显示 ≥1 票的，按票数降序。
@@ -12694,10 +13446,18 @@ class ReservedCard(QWidget):
         row.setSpacing(6)
         self.vote_btn = PushButton("已想要" if voted else "我想要 +1")
         self.vote_btn.setFixedHeight(28)
+        # 已投票时置灰（取消交给右侧独立的「取消」按钮）；未投票时可点投票
         self.vote_btn.setEnabled(not voted)
         self.vote_btn.setCursor(Qt.PointingHandCursor)
         self.vote_btn.clicked.connect(lambda: self._vote())
         row.addWidget(self.vote_btn)
+        # 独立「取消」按钮：只有已投票时才出现，语义明确，避免同一个键又投又撤
+        self.cancel_btn = PushButton("取消")
+        self.cancel_btn.setFixedHeight(28)
+        self.cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_btn.setVisible(bool(voted))
+        self.cancel_btn.clicked.connect(lambda: self._cancel())
+        row.addWidget(self.cancel_btn)
         self._votes_label = CaptionLabel("%d 人想要" % self._votes)
         row.addWidget(self._votes_label)
         row.addStretch(1)
@@ -12711,15 +13471,37 @@ class ReservedCard(QWidget):
         root.addLayout(row)
 
     def _vote(self):
+        """独立投票按钮：+1，投完把投票键置灰、露出「取消」。"""
         key = self.app.get("key", "")
+        if not key:
+            return
         try:
             record_wish(key)
         except Exception:
             pass
         self.vote_btn.setText("已想要")
-        self.vote_btn.setEnabled(False)
-        # 票数立刻 +1：点了没反应会被当成"按钮是假的"（用户真问过进度条同样的事）
+        self.vote_btn.setEnabled(False)      # 投完置灰，取消走独立按钮
+        self.cancel_btn.setVisible(True)
+        # 票数立刻 +1：点了没反应会被当成"按钮是假的"
         self._votes += 1
+        self._votes_label.setText("%d 人想要" % self._votes)
+        if self._on_vote is not None:
+            self._on_vote(key)
+
+    def _cancel(self):
+        """独立取消按钮：撤销这一票，投票键恢复可点、隐藏取消。"""
+        key = self.app.get("key", "")
+        if not key:
+            return
+        try:
+            unrecord_wish(key)
+        except Exception:
+            pass
+        self.vote_btn.setText("我想要 +1")
+        self.vote_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+        # 票数立刻 -1，下限 0 不为负
+        self._votes = max(0, self._votes - 1)
         self._votes_label.setText("%d 人想要" % self._votes)
         if self._on_vote is not None:
             self._on_vote(key)
@@ -12760,6 +13542,11 @@ class ReservedSection(QWidget):
         self._totals = _load_wish_totals()
         # 合并票数变化时回调（预约榜用它同步右上角的小榜）；传 None 即不接
         self._on_counts = on_counts
+        # 投票/取消后的实时同步 worker（同一时刻只跑一个；新动作排队，跑完接着发）
+        self._sync_worker = None
+        self._pending_sync = None
+        # 汇总拉取 worker（并发保护用）
+        self._totals_worker = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -12798,19 +13585,58 @@ class ReservedSection(QWidget):
 
         self.rebuild()
         self._start_totals_worker()
+        # 轻量周期刷新：让其它用户的新投票较快出现（未开遥测则内部直接跳过）
+        self._periodic_timer = QTimer(self)
+        self._periodic_timer.setInterval(90 * 1000)
+        self._periodic_timer.timeout.connect(self._start_totals_worker)
+        self._periodic_timer.start()
 
     def _start_totals_worker(self):
         """拉一次全网汇总（每轮应用生命周期一次）。没开统计就不跟服务器说话。"""
         if not _wish_totals_url() or not telemetry_enabled():
             return
+        # 并发保护：已有 worker 在跑就跳过，避免多次叠加拉取
+        if self._totals_worker is not None and self._totals_worker.isRunning():
+            return
         self._totals_worker = WishTotalsWorker(self)
         self._totals_worker.totals_ok.connect(self._on_totals)
         self._totals_worker.start()
 
+    def _on_card_vote(self, key):
+        """卡片被投票/取消后的回调：判定方向，后台同步 + 重拉，绝不在此同步 rebuild。"""
+        try:
+            voted = _wish_voted().get(key, False)
+        except Exception:
+            voted = False
+        # 只保留「最后一次」动作并排队：快速双击（投→取消）时若直接丢弃第二次，
+        # 服务端会永久多一票（幂等只在重复发同一方向时生效）。排队保证最终态一致。
+        self._pending_sync = (key, "wish" if voted else "unwish")
+        self._drain_sync()
+
+    def _drain_sync(self):
+        """顺序消费排队的同步动作：当前 worker 跑完再发下一个，避免并发下方向错乱。"""
+        if self._pending_sync is None:
+            return
+        try:
+            if self._sync_worker is not None and self._sync_worker.isRunning():
+                return  # 在跑：等它的 finished 再继续 drain
+        except Exception:
+            pass
+        key, kind = self._pending_sync
+        self._pending_sync = None
+        try:
+            self._sync_worker = WishSyncWorker(key, kind, self)
+            self._sync_worker.totals_ok.connect(self._on_totals)
+            self._sync_worker.finished.connect(self._drain_sync)
+            self._sync_worker.start()
+        except Exception:
+            pass
+
     def _on_totals(self, wishes):
-        """汇总到了：换数据重建（跨线程信号，Qt 自动排队回 UI 线程）。"""
+        """汇总到了：换数据重建。延迟到事件循环下一拍再重建，避免在按钮信号
+        回调链里同步删除正在发信号的控件（否则崩溃/异常）。"""
         self._totals = dict(wishes or {})
-        self.rebuild()
+        QTimer.singleShot(0, self.rebuild)
 
     def _schedule_rebuild(self):
         """输入后重置分页并防抖重建（每敲一个字都全量重建会卡）。"""
@@ -12819,6 +13645,12 @@ class ReservedSection(QWidget):
 
     def _show_more(self):
         self._page += self.PAGE_SIZE
+        self.rebuild()
+
+    def set_apps(self, apps):
+        """自动同步拉到新条目后更新预约清单并重建。"""
+        self._apps = list(apps or [])
+        self._page = self.PAGE_SIZE
         self.rebuild()
 
     def rebuild(self):
@@ -12852,7 +13684,7 @@ class ReservedSection(QWidget):
                 key = a.get("key", "")
                 grid.addWidget(ReservedCard(
                     a, int(counts.get(key, 0) or 0),
-                    bool(voted.get(key)), on_vote=lambda _k: None),
+                    bool(voted.get(key)), on_vote=self._on_card_vote),
                     i // 3, i % 3)
             wrap = QWidget()
             wrap.setLayout(grid)
@@ -12882,6 +13714,179 @@ class ReservedSection(QWidget):
         return q in hay
 
 
+# ===== 预约目录自动同步（MirrorChyan 稳定渠道）=====
+# 启动后台拉一次 MirrorChyan 项目页，把新增的「游戏工具」并入预约清单：
+#   · 只增不删（旧条目、手工字段如 repo 全部保留）
+#   · 新条目图标下到 .cache/mc_icons/<key>.png（打包只读时失败则走色块回退）
+#   · 24h 节流、失败静默 —— 不阻塞主页、不弹窗
+_MC_PROJECTS_URL = "https://mirrorchyan.com/zh/projects?channel=stable"
+_MC_SYNC_TTL = 24 * 3600
+_MC_DEP_KEYS = {"dotnet10", "MaaFramework", "MaaCommonAssets", "MFAAvalonia",
+                "MFAWPF", "MFW-PyQt6", "MXU"}
+_MC_SUPPORTED_KEYS = {"okww", "ok-nte", "ok-end-field", "MaaEnd", "ZZZ-OneDragon"}
+
+
+def _mc_cache_path():
+    return os.path.join(_cache_dir(), "reserved_catalog.json")
+
+
+def _mc_icons_dir():
+    return os.path.join(_cache_dir(), "mc_icons")
+
+
+def _mc_abs(u):
+    u = (u or "").strip()
+    if not u:
+        return ""
+    if u.startswith("http"):
+        return u
+    if u.startswith("//"):
+        return "https:" + u
+    return "https://mirrorchyan.com" + (u if u.startswith("/") else "/" + u)
+
+
+def _mc_classify(item):
+    rid = (item.get("resource") or item.get("rid") or "").strip()
+    url = (item.get("url") or "").lower()
+    if rid.startswith("ok") or "ok-script" in url or "/ok-" in url:
+        return "ok-script"
+    if rid.lower().startswith(("maa", "mra", "maat", "mbcc", "mcca")) \
+            or "maaframework" in url or "/maa" in url:
+        return "maa"
+    return "standalone"
+
+
+def _mc_iter_objects(html, start_key):
+    out = []
+    for m in re.finditer(re.escape('{"%s"' % start_key), html):
+        i = m.start()
+        depth = 0
+        end = None
+        for j in range(i, len(html)):
+            if html[j] == "{":
+                depth += 1
+            elif html[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
+        if end:
+            try:
+                out.append(json.loads(html[i:end]))
+            except Exception:
+                pass
+    return out
+
+
+class MirrorReservedWorker(object):
+    """同步 MirrorChyan 稳定渠道项目 → 合并进预约清单（只增不删）。
+
+    纯对象、无 Qt 线程：由 OverviewPage 放到 daemon 线程里跑，避免 QThread 在
+    应用退出瞬间「Destroyed while running」崩溃。
+    """
+
+    def __init__(self, base_apps):
+        self._base = [a for a in (base_apps or []) if isinstance(a, dict)]
+
+    def sync(self):
+        try:
+            return self._sync()
+        except Exception:
+            return list(self._base)
+
+    def _fetch_items(self):
+        req = urllib.request.Request(_MC_PROJECTS_URL,
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            html = r.read().decode("utf-8", "replace")
+        html = html.replace('\\"', '"').replace("\\\\", "\\")
+        seen, uniq = set(), []
+        for it in _mc_iter_objects(html, "type_id"):
+            rid = (it.get("resource") or it.get("rid") or "").strip()
+            if rid and rid not in seen:
+                seen.add(rid)
+                uniq.append(it)
+        return uniq
+
+    def _ensure_icon(self, key, mc_image, website):
+        d = _mc_icons_dir()
+        dst = os.path.join(d, "%s.png" % key)
+        try:
+            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+                return dst
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            return dst
+        urls = []
+        if mc_image:
+            urls.append(_mc_abs(mc_image))
+        if website:
+            urls.append(_mc_abs(website).rstrip("/") + "/favicon.ico")
+        for u in urls:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = r.read()
+                if data and len(data) >= 100:
+                    with open(dst, "wb") as f:
+                        f.write(data)
+                    return dst
+            except Exception:
+                continue
+        return dst
+
+    def _merge(self, items):
+        merged = [dict(a) for a in self._base]
+        have = {(a.get("key") or "").strip() for a in merged if isinstance(a, dict)}
+        for it in items:
+            if (it.get("type_id") or "").strip() != "GameTools":
+                continue
+            rid = (it.get("resource") or it.get("rid") or "").strip()
+            if not rid or rid in _MC_DEP_KEYS or rid in _MC_SUPPORTED_KEYS or rid in have:
+                continue
+            # 「异环 ok-nte」的 zip 变体已由正式条目覆盖，跳过
+            if rid == "ok-nte-zip":
+                continue
+            name = (it.get("name") or "").strip() or rid
+            desc = (it.get("desc") or "").strip()
+            m = re.search(r"《(.+?)》", desc)
+            website = (it.get("url") or "").strip() or \
+                ("https://mirrorchyan.com/zh/projects?rid=%s" % rid)
+            icon = self._ensure_icon(rid, (it.get("image") or "").strip(), website)
+            entry = {
+                "key": rid, "display": name, "reserved": True,
+                "ecosystem": _mc_classify(it),
+                "game": m.group(1) if m else "",
+                "rid": rid, "mc_image": (it.get("image") or "").strip(),
+                "icon": icon, "website": website,
+                "auto_added": True,
+            }
+            merged.append(entry)
+            have.add(rid)
+        return merged
+
+    def _sync(self):
+        now = time.time()
+        cache = _load_json(_mc_cache_path())
+        if isinstance(cache, dict) and isinstance(cache.get("apps"), list) \
+                and now - float(cache.get("updated_at") or 0) < _MC_SYNC_TTL:
+            # 缓存新鲜：base 优先（保留本地改动），缓存里多出来的自动条目补进来
+            merged = [dict(a) for a in self._base]
+            have = {(a.get("key") or "").strip() for a in merged}
+            for a in cache["apps"]:
+                if isinstance(a, dict) and (a.get("key") or "").strip() not in have:
+                    merged.append(a)
+                    have.add((a.get("key") or "").strip())
+            return merged
+        items = self._fetch_items()
+        merged = self._merge(items)
+        try:
+            _save_json(_mc_cache_path(), {"updated_at": now, "apps": merged})
+        except Exception:
+            pass
+        return merged
+
+
 class OverviewPage(QWidget):
     """总览页：横幅轮播 + 榜单 + 正式助手卡片网格 + 下方预约区（整页可滚动）。
 
@@ -12891,6 +13896,9 @@ class OverviewPage(QWidget):
 
     sig_open_detail = Signal(str)
     sig_open_mas = Signal()          # 点右上角「AUTO-MAS 任务编排」
+    _mc_done = Signal(list)          # 预约目录自动同步完成（跨线程回主线程用）
+    _tt_done = Signal()              # TapTap 海报更新完成
+    _sra_done = Signal()             # SRA 版本图更新完成
 
     def __init__(self, apps, cards, on_scan=None, reserved=None):
         super().__init__()
@@ -13030,9 +14038,29 @@ class OverviewPage(QWidget):
 
         root.addStretch(1)
 
+        # 预约目录自动同步（MirrorChyan 稳定渠道）：启动后台拉一次，新增自动并入
+        # 预约区（只增不删，24h 节流，失败静默）——用户不必再手动跑脚本。
+        self._mc_worker = None
+        self._mc_done.connect(self._on_mc_reserved)
+        self._tt_busy = False
+        self._tt_done.connect(self._on_tt_done)
+        self._sra_busy = False
+        self._sra_done.connect(self._on_sra_done)
+        QTimer.singleShot(1500, self._start_mc_sync)
+
         # 并入全局心跳。总览页本身**不扫进程**——它只读各卡片的 snapshot()。
         # 连接顺序上 AppCard 先注册（Launcher 先建卡后建总览页），Qt 按连接顺序
         # 调用槽，故这里刷到的必是本轮最新值，不会出现"总览滞后一拍"。
+        # 动效：给总览页内按钮/榜单行装按压反馈（参考 Astryx，按下叠淡遮罩）
+        try:
+            from PySide6.QtWidgets import QWidget as _QW
+            for _b in self.findChildren(_QW):
+                _cn = _b.metaObject().className()
+                if _cn in ("PushButton", "QPushButton", "_ClickableRow"):
+                    _install_press_feedback(_b)
+        except Exception:
+            pass
+
         heartbeat().tick.connect(self.refresh)
 
     def _grid_foot_text(self, shown):
@@ -13201,6 +14229,104 @@ class OverviewPage(QWidget):
             # 轮播是锦上添花，任何异常都不能拖垮总览页
             pass
         self._maybe_fetch_posters()
+        self._maybe_fetch_sra_posters()
+        self._maybe_fetch_taptap_posters()
+
+    def _maybe_fetch_sra_posters(self):
+        """后台按 sra_game 拉各游戏当前版本 cover（daemon 线程，节流，失败静默）。"""
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if getattr(self, "_sra_busy", False):
+            return
+        apps = [a for a in self._apps
+                if isinstance(a, dict) and not a.get("reserved")
+                and str(a.get("sra_game") or "").strip()]
+        if not apps:
+            return
+        meta = _load_json(_sra_meta_path())
+        if not isinstance(meta, dict):
+            meta = {}
+        now = time.time()
+        need = False
+        for a in apps:
+            k = a.get("key", "")
+            prev = meta.get(k) if isinstance(meta.get(k), dict) else {}
+            if now - float(prev.get("fetched_at") or 0) >= _SRA_TTL \
+                    or not os.path.exists(_sra_poster_path(k)):
+                need = True
+                break
+        if not need:
+            return
+        self._sra_busy = True
+
+        def _work():
+            changed = False
+            try:
+                changed = _sync_sra_posters(apps)
+            except Exception:
+                changed = False
+            self._sra_busy = False
+            if changed:
+                try:
+                    self._sra_done.emit()
+                except Exception:
+                    pass
+
+        try:
+            threading.Thread(target=_work, daemon=True).start()
+        except Exception:
+            self._sra_busy = False
+
+    def _on_sra_done(self):
+        self._refresh_banner()
+
+    def _maybe_fetch_taptap_posters(self):
+        """后台按 taptap_id 拉各助手的当前版本 banner 图（daemon 线程，节流，失败静默）。"""
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        if getattr(self, "_tt_busy", False):
+            return
+        apps = [a for a in self._apps
+                if isinstance(a, dict) and not a.get("reserved")
+                and str(a.get("taptap_id") or "").strip()]
+        if not apps:
+            return
+        meta = _load_json(_tt_meta_path())
+        if not isinstance(meta, dict):
+            meta = {}
+        now = time.time()
+        need = False
+        for a in apps:
+            k = a.get("key", "")
+            prev = meta.get(k) if isinstance(meta.get(k), dict) else {}
+            if now - float(prev.get("fetched_at") or 0) >= _TT_TTL \
+                    or not os.path.exists(_tt_poster_path(k)):
+                need = True
+                break
+        if not need:
+            return
+        self._tt_busy = True
+
+        def _work():
+            changed = False
+            try:
+                changed = _sync_taptap_posters(apps)
+            except Exception:
+                changed = False
+            self._tt_busy = False
+            if changed:
+                try:
+                    self._tt_done.emit()
+                except Exception:
+                    pass
+
+        try:
+            threading.Thread(target=_work, daemon=True).start()
+        except Exception:
+            self._tt_busy = False
+
+    def _on_tt_done(self):
+        self._refresh_banner()
 
     def _maybe_fetch_posters(self):
         """为「配了 poster 但本地没缓存」的 app 后台补下一张图。
@@ -13240,6 +14366,52 @@ class OverviewPage(QWidget):
             pass
         self._refresh_banner()
 
+    def _start_mc_sync(self):
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return  # 测试/无界面环境不联网
+        base = list(self._reserved)
+
+        def _work():
+            merged = MirrorReservedWorker(base).sync()
+            try:
+                self._mc_done.emit(merged)
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=_work, daemon=True).start()
+        except Exception:
+            pass
+
+    def _on_mc_reserved(self, merged):
+        try:
+            if not isinstance(merged, list) or len(merged) <= len(self._reserved):
+                return
+            self._reserved = merged
+            rs = getattr(self, "reserved_section", None)
+            if rs is not None:
+                rs.set_apps(merged)
+            rr = getattr(self, "rank_rail", None)
+            if rr is not None:
+                rr.set_reserved(merged)
+        except Exception:
+            pass
+
+    def _stats_repo_map(self):
+        """统计仓库映射：官方 6 个 + （配了 GitHub 令牌时）全目录预约仓库。
+
+        没配令牌时只拉官方 6 个——匿名 GitHub API 配额 60/小时，拉全目录不够用；
+        配了令牌（5000/小时）一轮就能把 61 个仓库拉全，BGI 等预约项目也能上榜。
+        """
+        m = dict(_GITHUB_REPOS)
+        if github_authenticated():
+            try:
+                for repo, key in _catalog_repos(getattr(self, "_reserved", []) or [], {}):
+                    m.setdefault(key, repo)
+            except Exception:
+                pass
+        return m
+
     def _start_stats_worker(self):
         """先用缓存立即渲染，过期/失败超时才后台拉新——主页加载永远不等网络。"""
         try:
@@ -13253,7 +14425,7 @@ class OverviewPage(QWidget):
             recent_fail = (now - float(cache.get("attempted_at") or 0)
                            < _STATS_RETRY_SEC)
             if not fresh and not recent_fail:
-                self._stats_worker = GitHubStatsWorker()
+                self._stats_worker = GitHubStatsWorker(self._stats_repo_map())
                 self._stats_worker.done.connect(self._on_stats_done)
                 self._stats_worker.start()
             # 下载榜：先用缓存渲染，再限量分批拉全目录（官方 + 预约）
@@ -13637,6 +14809,24 @@ class SettingsPage(QWidget):
         self.self_dl_bar.setFixedHeight(4)
         self.self_dl_bar.setVisible(False)
         root.addWidget(self.self_dl_bar)
+
+        # ===== 导出诊断包（给作者排障用）=====
+        root.addSpacing(10)
+        root.addWidget(StrongBodyLabel("导出诊断包"))
+        exp_tip = CaptionLabel(
+            "把最近的日志与运行报告（截图 + HTML）打成一个 .7z，方便发给作者排障。"
+            "默认只含最近 1 天，超过 20 MB 会自动裁剪最老的内容。")
+        exp_tip.setWordWrap(True)
+        root.addWidget(exp_tip)
+        self.export_btn = PushButton("导出诊断包")
+        self.export_btn.setFixedSize(120, 34)
+        self.export_btn.setCursor(Qt.PointingHandCursor)
+        self.export_btn.clicked.connect(self._on_export_diag)
+        root.addWidget(self.export_btn, 0, Qt.AlignLeft)
+        self.export_tip = CaptionLabel("")
+        self.export_tip.setWordWrap(True)
+        self.export_tip.setStyleSheet("color:#888780; font-size:11px;")
+        root.addWidget(self.export_tip)
 
         # 版本号固定钉在页脚：报 bug 时能说清自己在跑哪个版本（不占标题栏）
         ver = CaptionLabel("版本 v%s" % APP_VERSION)
@@ -14063,6 +15253,36 @@ class SettingsPage(QWidget):
 
     SELF_REPO = "Gyl1219/game-launcher-hub"
 
+    def _on_export_diag(self):
+        """导出诊断包（最近 1 天日志 + 运行报告）。"""
+        if _reports is None:
+            QMessageBox.information(self, "导出诊断包",
+                                    "运行报告模块缺失，无法导出。")
+            return
+        try:
+            self.export_btn.setEnabled(False)
+            self.export_tip.setText("正在打包…")
+            QApplication.processEvents()
+            res = _reports.export_logs(days=1)
+            if res.ok:
+                self.export_tip.setText(
+                    "已导出到：%s\n%s" % (res.path, res.message))
+                try:
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(
+                        os.path.dirname(res.path)))
+                except Exception:
+                    pass
+            else:
+                self.export_tip.setText("导出失败：%s" % res.message)
+                QMessageBox.information(self, "导出诊断包", res.message)
+        except Exception as e:
+            self.export_tip.setText("导出失败：%s" % e)
+        finally:
+            try:
+                self.export_btn.setEnabled(True)
+            except Exception:
+                pass
+
     def _on_self_check(self, force=False):
         """点「检查更新」或启动后自动查一次。worker 已在跑就忽略，防重复点。"""
         if getattr(self, "_self_worker", None) is not None and \
@@ -14226,7 +15446,7 @@ class SettingsPage(QWidget):
         self.self_dl_btn.setEnabled(False)
 
     def _on_self_download(self):
-        """下载新版 exe 到 .cache/selfupdate/（不自动替换，替换要用户自己决定）。"""
+        """下载新版：优先增量 update.7z（几 MB），没有就整包。"""
         info = getattr(self, "_self_info", None) or {}
         url = info.get("url") or ""
         tag = (info.get("latest") or "new").lstrip("v")
@@ -14236,9 +15456,25 @@ class SettingsPage(QWidget):
                 self._self_dl_worker.isRunning():
             return
 
+        # 按资产名决定后缀与文件名（update.7z / full.7z / full.zip / .exe）
+        lower = url.lower()
+        if lower.endswith(".7z"):
+            suffix = ".7z"
+        elif lower.endswith(".zip"):
+            suffix = ".zip"
+        else:
+            suffix = ".exe"
         save_dir = os.path.join(LAUNCHER_CACHE_DIR, "selfupdate")
         os.makedirs(save_dir, exist_ok=True)
-        save_path = os.path.join(save_dir, "game-launcher-hub-v%s-win64.exe" % tag)
+        save_path = os.path.join(
+            save_dir, "game-launcher-hub-v%s-win64%s" % (tag, suffix))
+        # 老文件清掉，避免拿到上一版的残留
+        for old in os.listdir(save_dir):
+            if old.startswith("game-launcher-hub-") and old != os.path.basename(save_path):
+                try:
+                    os.remove(os.path.join(save_dir, old))
+                except OSError:
+                    pass
 
         self.self_dl_btn.setEnabled(False)
         self.self_dl_btn.setText("下载中…")
@@ -14269,13 +15505,20 @@ class SettingsPage(QWidget):
             mb = os.path.getsize(path) / (1024 * 1024)
         except Exception:
             pass
+
+        # 增量包/整包：可以就地更新并自动重启
+        if _selfupdate is not None and path.lower().endswith(".7z"):
+            self._apply_self_update(path, tag, mb)
+            return
+
+        # 兜底：旧式单文件（或 zip），提示用户手动替换
         box = QMessageBox(self)
         box.setWindowTitle("下载完成")
         box.setIcon(QMessageBox.Information)
         box.setText("已下载 v%s（%.1f MB）：\n%s" % (tag, mb, path))
         box.setInformativeText(
             "当前启动器仍在运行，替换前请先关闭它。\n"
-            "关闭后用上面这个新 exe 覆盖/替换即可完成升级。")
+            "关闭后用上面这个文件覆盖/替换即可完成升级。")
         open_btn = box.addButton("打开所在文件夹", QMessageBox.ActionRole)
         box.addButton("好", QMessageBox.AcceptRole)
         box.exec()
@@ -14285,6 +15528,53 @@ class SettingsPage(QWidget):
             except Exception:
                 QDesktopServices.openUrl(
                     QUrl.fromLocalFile(os.path.dirname(path)))
+
+    def _apply_self_update(self, path, tag, mb):
+        """增量更新：解压 → 写更新脚本 → 退出启动器 → 脚本替换并重启。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("安装更新")
+        box.setIcon(QMessageBox.Question)
+        box.setText("已下载 v%s（%.1f MB）" % (tag, mb))
+        box.setInformativeText(
+            "点「立即更新」后启动器会退出，替换文件并自动重新启动。\n"
+            "正在运行的助手不会受影响。")
+        go_btn = box.addButton("立即更新", QMessageBox.AcceptRole)
+        box.addButton("稍后", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not go_btn:
+            return
+
+        app_dir = LAUNCHER_DIR
+        exe_name = os.path.basename(sys.executable) or "game-launcher-hub.exe"
+        ok, msg, script = _selfupdate.prepare(
+            app_dir, path, exe_name, os.getpid())
+        if not ok:
+            QMessageBox.warning(self, "更新失败",
+                                "%s\n\n可继续使用旧版，或手动解压替换。" % msg)
+            return
+        if not _selfupdate.launch_updater(script):
+            QMessageBox.warning(self, "更新失败",
+                                "无法启动更新程序，可手动替换。\n%s" % script)
+            return
+
+        # 交给更新脚本：它会等本进程退出后再搬运文件
+        self.status_label.setText("正在更新…")
+        QTimer.singleShot(300, self._quit_for_update)
+
+    def _quit_for_update(self):
+        """为更新而退出：走正常的关闭清理，但不弹关窗选择框。"""
+        try:
+            self._tray_force_exit = True
+        except Exception:
+            pass
+        try:
+            self.close()
+        except Exception:
+            pass
+        try:
+            QApplication.instance().quit()
+        except Exception:
+            pass
 
     def _on_self_dl_failed(self, msg):
         self._self_dl_worker = None

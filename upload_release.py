@@ -1,33 +1,46 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""用 GitHub PAT 建 Release 并上传单文件 exe。仅本地发版用，不随仓库分发。
+"""发版上传：把一个版本目录下的全部资产传到 GitHub Release。
 
-- 版本号自动读 launcher.py 的 APP_VERSION（避免脚本与代码版本不一致）
-- 发布说明读同目录 RELEASE_NOTES.md；没有则用兜底文案
+对齐 ok-manager 的发布方式，每个版本 6 个资产：
+
+    game-launcher-hub-v<ver>-files.json   文件清单 + sha256（下版做 diff 用）
+    game-launcher-hub-v<ver>-update.7z    增量包（应用内更新用，通常几 MB）
+    game-launcher-hub-v<ver>-full.7z      整包（兜底/便携）
+    game-launcher-hub-v<ver>-full.zip     整包 zip
+    SHA256SUMS.txt                        校验
+
+前置：先用 build_release.py 产出 release/v<ver>/
 
 用法:
     set GITHUB_TOKEN=ghp_xxx
-    python upload_release.py
-依赖: 仅标准库 urllib（不依赖 requests）。
+    python upload_release.py                 # 发 release/v<APP_VERSION>
+    python upload_release.py --dir release/v1.6.0
+    python upload_release.py --dry-run       # 只打印将上传什么
+依赖: 仅标准库 urllib。
 """
+
+import argparse
+import json
 import os
 import re
 import sys
-import json
 import urllib.request
-
-TOKEN = os.environ.get("GITHUB_TOKEN")
-if not TOKEN:
-    raise SystemExit("缺少环境变量 GITHUB_TOKEN")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OWNER, REPO = "Gyl1219", "game-launcher-hub"
-# 默认 dist\game-launcher-hub.exe；argv[1] 可指定别的路径
-# （dist exe 被正在运行的实例锁住时，打包到 dist_new 再从那里发）
-EXE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "dist", "game-launcher-hub.exe")
+TOKEN_ENVS = ("[secret]", "GH_TOKEN", "GITHUB_TOKEN")
 
 
-def _app_version():
+def token():
+    for name in TOKEN_ENVS:
+        v = os.environ.get(name)
+        if v and v.strip():
+            return v.strip()
+    return ""
+
+
+def app_version():
     with open(os.path.join(HERE, "launcher.py"), encoding="utf-8") as f:
         m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
     if not m:
@@ -35,7 +48,7 @@ def _app_version():
     return m.group(1)
 
 
-def _body(version):
+def body(version):
     p = os.path.join(HERE, "RELEASE_NOTES.md")
     if os.path.isfile(p):
         with open(p, encoding="utf-8") as f:
@@ -43,65 +56,85 @@ def _body(version):
     return "# game-launcher-hub v%s\n" % version
 
 
-VERSION = _app_version()
-TAG = "v" + VERSION
-NAME = "v%s 正式稳定版" % VERSION
-BODY = _body(VERSION)
-
-
-def _req(method, url, data=None, headers=None, timeout=600):
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", "Bearer " + TOKEN)
-    req.add_header("Accept", "application/vnd.github+json")
-    req.add_header("User-Agent", "OKLauncher-Release")
-    req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    if headers:
-        for k, v in headers.items():
-            req.add_header(k, v)
-    return urllib.request.urlopen(req, timeout=timeout)
+def req(method, url, data=None, headers=None, timeout=900):
+    r = urllib.request.Request(url, data=data, method=method)
+    r.add_header("Authorization", "Bearer " + token())
+    r.add_header("Accept", "application/vnd.github+json")
+    r.add_header("User-Agent", "OKLauncher-Release")
+    r.add_header("X-GitHub-Api-Version", "2022-11-28")
+    for k, v in (headers or {}).items():
+        r.add_header(k, v)
+    return urllib.request.urlopen(r, timeout=timeout)
 
 
 def main():
-    if not os.path.exists(EXE):
-        raise SystemExit("找不到 %s，请先 PyInstaller 打包" % EXE)
-    print("发布 %s（%s）" % (TAG, NAME))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", help="资产目录（默认 release/v<APP_VERSION>）")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
 
-    payload = json.dumps(
-        {
-            "tag_name": TAG,
-            "name": NAME,
-            "body": BODY,
-            "draft": False,
-            "prerelease": False,
-            "generate_release_notes": False,
-        }
-    ).encode("utf-8")
-    with _req(
-        "POST",
-        "https://api.github.com/repos/%s/%s/releases" % (OWNER, REPO),
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    ) as r:
+    version = app_version()
+    tag = "v" + version
+    src = args.dir or os.path.join(HERE, "release", tag)
+    if not os.path.isdir(src):
+        raise SystemExit("找不到资产目录：%s\n请先运行 build_release.py" % src)
+
+    files = sorted(
+        n for n in os.listdir(src)
+        if os.path.isfile(os.path.join(src, n))
+    )
+    if not files:
+        raise SystemExit("资产目录是空的：%s" % src)
+
+    print("发布 %s（%d 个资产）" % (tag, len(files)))
+    for n in files:
+        print("  %-50s %8.2f MB" % (n, os.path.getsize(os.path.join(src, n)) / 1048576.0))
+    if args.dry_run:
+        print("(dry-run：不实际上传)")
+        return 0
+
+    if not token():
+        raise SystemExit("缺少 GitHub 令牌（环境变量 %s）" % "/".join(TOKEN_ENVS))
+
+    payload = json.dumps({
+        "tag_name": tag,
+        "name": "v%s" % version,
+        "body": body(version),
+        "draft": False,
+        "prerelease": False,
+        "generate_release_notes": False,
+    }).encode("utf-8")
+    with req("POST", "https://api.github.com/repos/%s/%s/releases" % (OWNER, REPO),
+             data=payload, headers={"Content-Type": "application/json"}) as r:
         rel = json.load(r)
     print("Release 已创建:", rel["html_url"])
     rel_id = rel["id"]
 
-    size = os.path.getsize(EXE)
-    with open(EXE, "rb") as f:
-        with _req(
-            "POST",
-            "https://uploads.github.com/repos/%s/%s/releases/%d/assets?name=%s"
-            % (OWNER, REPO, rel_id, "game-launcher-hub.exe"),
-            data=f,
-            headers={
-                "Content-Type": "application/octet-stream",
-                "Content-Length": str(size),
-            },
-        ) as r2:
-            info = json.load(r2)
-    print("资产上传完成: state=%s size=%s" % (info.get("state"), info.get("size")))
-    print("发布地址:", rel["html_url"])
+    failed = []
+    for name in files:
+        path = os.path.join(src, name)
+        size = os.path.getsize(path)
+        try:
+            with open(path, "rb") as f:
+                with req("POST",
+                         "https://uploads.github.com/repos/%s/%s/releases/%d/assets?name=%s"
+                         % (OWNER, REPO, rel_id, name),
+                         data=f,
+                         headers={"Content-Type": "application/octet-stream",
+                                  "Content-Length": str(size)}) as r2:
+                    info = json.load(r2)
+            print("  上传完成 %-46s state=%s size=%s" % (
+                name, info.get("state"), info.get("size")))
+        except Exception as e:
+            failed.append(name)
+            print("  上传失败 %-46s %s" % (name, e))
+
+    print("\n发布地址:", rel["html_url"])
+    if failed:
+        print("失败资产:", ", ".join(failed))
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -24,7 +24,9 @@
       "pythonw": "ok-nte/ok-nte/data/apps/ok-nte/python/pythonw.exe",
       "icon": "assets/ok-nte.png",
       "poster": "https://img-tc.tapimg.com/market/images/50fba011240094ada1c4bf2fd4f56d08.jpg/_tap_screenshot.jpg",
-      "website": "https://ok-script.com/ok-nte/"
+      "website": "https://ok-script.com/ok-nte/",
+      "taptap_id": "714119",
+      "sra_game": "nte"
     },
     {
       "key": "ok-ww",
@@ -35,7 +37,9 @@
       "pythonw": "ok-ww/data/apps/ok-ww/python/pythonw.exe",
       "icon": "assets/ok-ww.png",
       "poster": "https://prod-alicdn-community.kurobbs.com/window/17c02c96d8ea465cbeee77d794e6e1dc20260919.jpg?x-oss-process=image%2Fformat%2Cwebp",
-      "website": "https://ok-script.com/ok-ww/"
+      "website": "https://ok-script.com/ok-ww/",
+      "taptap_id": "234280",
+      "sra_game": "ww"
     },
     {
       "key": "ok-end-field",
@@ -46,7 +50,9 @@
       "pythonw": "ok-end-field/data/apps/ok-end-field/python/pythonw.exe",
       "icon": "assets/ok-end-field.png",
       "poster": "https://img-tc.tapimg.com/market/images/52fe8d20c93586192326a8589bae7fbc.jpg/_tap_screenshot.jpg",
-      "website": "https://ok-script.com/ok-end-field/"
+      "website": "https://ok-script.com/ok-end-field/",
+      "taptap_id": "232326",
+      "sra_game": "end"
     },
     {
       "key": "whimbox",
@@ -58,7 +64,9 @@
       "pythonw": "",
       "icon": "whimbox.png",
       "poster": "https://webstatic.papegames.com/5af052bffce5c899/images/bg/QLAcPB3VMIdKZPCg.jpg",
-      "website": "https://github.com/nikkigallery/Whimbox"
+      "website": "https://github.com/nikkigallery/Whimbox",
+      "taptap_id": "247283",
+      "sra_game": "infinitynikki"
     },
     {
       "_comment": "generic = 独立 exe 程序：既不是 ok-script 系（无 app.json），也不是奇想盒那种 exe+whl 形态。不做 GitHub 更新检查（它自带 git 增量更新），只管装没装/启停/卸载。版本从安装目录的本地 git tag 读取。",
@@ -71,7 +79,9 @@
       "pythonw": "",
       "icon": "onedragon-zzz.png",
       "poster": "https://img-tc.tapimg.com/market/images/d351366d6635d9890e20e515e67a4b68.jpg/_tap_screenshot.jpg",
-      "website": "https://one-dragon.com/zzz/zh/home.html"
+      "website": "https://one-dragon.com/zzz/zh/home.html",
+      "taptap_id": "234493",
+      "sra_game": "zzz"
     },
     {
       "key": "maa-end",
@@ -85,7 +95,9 @@
       "pythonw": "",
       "icon": "maa-end.png",
       "poster": "https://img-tc.tapimg.com/market/images/52fe8d20c93586192326a8589bae7fbc.jpg/_tap_screenshot.jpg",
-      "website": "https://maaend.com/"
+      "website": "https://maaend.com/",
+      "taptap_id": "232326",
+      "sra_game": "end"
     }
   ],
   "_comment_mas": "AUTO-MAS 任务编排（融合集成，可选组件）。mas_enabled=false 时总览页右上角的入口整块隐藏、也不拉起后端。auto_mas_home 留空则用启动器目录下的 auto-mas/（后端把账号、队列、脚本配置、历史与日志写在这里，属用户数据，卸载程序本体不会动它）；auto_mas_install 留空则装到 install_root/AUTO-MAS。",
