@@ -44,6 +44,7 @@ import zipfile
 import shutil
 import time
 import hashlib
+from datetime import datetime, timedelta
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal, QUrl, QPoint, QSize, QEvent, QObject, QRectF
 from PySide6.QtGui import (QIcon, QPixmap, QDesktopServices, QImage, QPainter,
@@ -96,6 +97,13 @@ try:
     _reports.set_launcher_dir(LAUNCHER_DIR)
 except Exception:                                  # 模块缺失时启动器照常工作
     _reports = None
+
+# ===== 定时运行与电源管理（从 ok-manager 移植，第 2 批）=====
+# 周计划自动启动 + Windows 唤醒任务 + 运行防休眠 + 游戏日划分（独立模块 launcher_schedule/）。
+try:
+    import launcher_schedule as _schedule
+except Exception:                                  # 模块缺失时启动器照常工作
+    _schedule = None
 
 # 启动器自身的增量更新（update.7z → 退出后替换 → 自动重启）
 try:
@@ -9222,11 +9230,24 @@ class AppCard(CardWidget):
             mon.start_run(pid=proc.pid, log_files=logs, frames_dir=frames_dir,
                           recorder=rec, proc=proc)
             self._run_monitor = mon      # 保引用，别被 GC 掉
+            # 运行期间保持电脑不睡（定时运行被唤醒后 Windows 很快又会睡回去）
+            try:
+                if _schedule is not None and getattr(self, "_run_keepawake", None) is None:
+                    self._run_keepawake = _schedule.KeepAwake("run")
+            except Exception:
+                pass
         except Exception:
             pass
 
     def _on_run_finished(self, app, outcome, detail, summary, report_dir):
         """监控结束：写 HTML 报告 + 记历史。失败静默。"""
+        try:
+            _ka = getattr(self, "_run_keepawake", None)
+            if _ka is not None:
+                _ka.release()
+                self._run_keepawake = None
+        except Exception:
+            pass
         try:
             if _reports is None:
                 return
@@ -9242,6 +9263,12 @@ class AppCard(CardWidget):
                 errors=summary.get("errors") or [],
             )
             _reports.write_report(report, report_dir)
+            try:
+                _rh = int((_load_cfg_safe().get("schedule") or {}).get("daily_reset_hour") or 5)
+                _ld = (_schedule.logical_date(datetime.now(), _rh).isoformat()
+                       if _schedule is not None else "")
+            except Exception:
+                _ld = ""
             _reports.record_run({
                 "key": key,
                 "display": display,
@@ -9252,6 +9279,7 @@ class AppCard(CardWidget):
                 "ended_at": summary.get("ended_at", 0.0),
                 "exit_code": summary.get("exit_code"),
                 "report_dir": report_dir,
+                "logical_date": _ld,
             })
             _reports.prune_history()
         except Exception:
@@ -14647,6 +14675,275 @@ def ask_telemetry_on_first_run(parent=None):
         return False
 
 
+class ScheduleDialog(QDialog):
+    """设置 → 定时运行：周计划列表 + 唤醒/防休眠。
+
+    读写 config.json 的 schedule 段。周计划每条 = 助手 + 星期 + 时间。
+    保存时顺带同步 Windows 计划任务（launcher_schedule.WakeTaskService）。
+    """
+
+    _DAYS = (("一", 0), ("二", 1), ("三", 2), ("四", 3), ("五", 4), ("六", 5), ("日", 6))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("定时运行")
+        self.resize(820, 640)
+        self.setMinimumSize(640, 480)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self._apps = [a for a in LIVE_APPS if a.get("key")]
+        cfg = _load_cfg_safe()
+        sch = cfg.get("schedule")
+        self._sch = dict(sch) if isinstance(sch, dict) else {}
+        self._rows = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 16)
+        root.setSpacing(10)
+
+        root.addWidget(StrongBodyLabel("定时运行"))
+        tip = CaptionLabel(
+            "按周计划自动启动选定的助手。到点没开机/没运行也认（7 天内补一次）。"
+            "开启「唤醒电脑」后，用 Windows 计划任务提前几分钟把启动器拉起来。")
+        tip.setWordWrap(True)
+        root.addWidget(tip)
+
+        self.enabled_chk = CheckBox("启用定时运行")
+        self.enabled_chk.setCursor(Qt.PointingHandCursor)
+        self.enabled_chk.setChecked(bool(self._sch.get("enabled")))
+        root.addWidget(self.enabled_chk)
+
+        self.rows_box = QVBoxLayout()
+        self.rows_box.setSpacing(6)
+        root.addLayout(self.rows_box)
+
+        add_row = QHBoxLayout()
+        self.add_btn = PushButton("+ 添加一条定时")
+        self.add_btn.setFixedHeight(30)
+        self.add_btn.setCursor(Qt.PointingHandCursor)
+        self.add_btn.clicked.connect(lambda: self._add_row(None))
+        add_row.addWidget(self.add_btn)
+        add_row.addStretch(1)
+        root.addLayout(add_row)
+
+        opt = QHBoxLayout()
+        opt.setSpacing(8)
+        opt.addWidget(CaptionLabel("提前唤醒"))
+        self.lead_combo = ComboBox()
+        _lead_opts = _schedule.WAKE_LEAD_MINUTE_OPTIONS if _schedule else (1, 2, 5, 10)
+        for _v in _lead_opts:
+            self.lead_combo.addItem("%d 分钟" % _v, userData=_v)
+        try:
+            _cur_lead = int(self._sch.get("wake_lead_minutes") or 5)
+        except Exception:
+            _cur_lead = 5
+        try:
+            self.lead_combo.setCurrentIndex(list(_lead_opts).index(_cur_lead))
+        except Exception:
+            pass
+        opt.addWidget(self.lead_combo)
+        self.wake_chk = CheckBox("唤醒电脑（睡眠中也能按时启动）")
+        self.wake_chk.setCursor(Qt.PointingHandCursor)
+        self.wake_chk.setChecked(bool(self._sch.get("wake_to_run")))
+        opt.addWidget(self.wake_chk)
+        opt.addStretch(1)
+        root.addLayout(opt)
+
+        wrow = QHBoxLayout()
+        wrow.setSpacing(8)
+        self.wake_state_lbl = CaptionLabel("")
+        wrow.addWidget(self.wake_state_lbl)
+        self.wake_enable_btn = PushButton("启用允许唤醒计时器")
+        self.wake_enable_btn.setFixedHeight(28)
+        self.wake_enable_btn.setCursor(Qt.PointingHandCursor)
+        self.wake_enable_btn.clicked.connect(self._on_enable_wake_timers)
+        wrow.addWidget(self.wake_enable_btn)
+        wrow.addStretch(1)
+        root.addLayout(wrow)
+
+        self.next_lbl = CaptionLabel("")
+        self.next_lbl.setWordWrap(True)
+        root.addWidget(self.next_lbl)
+        root.addStretch(1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.cancel_btn = PushButton("取消")
+        self.cancel_btn.setFixedSize(96, 32)
+        self.cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(self.cancel_btn)
+        self.save_btn = PrimaryPushButton("保存")
+        self.save_btn.setFixedSize(96, 32)
+        self.save_btn.clicked.connect(self._on_save)
+        btns.addWidget(self.save_btn)
+        root.addLayout(btns)
+
+        for e in (self._sch.get("entries") or []):
+            self._add_row(e if isinstance(e, dict) else None)
+        self._refresh_wake_timer_state()
+        self._refresh_next_label()
+
+    def _refresh_wake_timer_state(self):
+        try:
+            ac, dc = _schedule.WakeTimerPolicy.read()
+            cn = {"enabled": "已启用", "disabled": "已禁用",
+                  "important_only": "仅重要计时器", "unknown": "未知"}
+            self.wake_state_lbl.setText(
+                "允许唤醒计时器：%s（电池：%s）" % (cn.get(ac, ac), cn.get(dc, dc)))
+            self.wake_enable_btn.setEnabled(ac != "enabled")
+        except Exception:
+            pass
+
+    def _on_enable_wake_timers(self):
+        try:
+            ok, err = _schedule.WakeTimerPolicy.enable()
+            if not ok:
+                QMessageBox.warning(
+                    self, "启用失败",
+                    "改不了电源计划设置：\n%s\n\n可到 Windows 设置 → 电源 里手动打开「允许唤醒计时器」。" % (err or ""))
+            self._refresh_wake_timer_state()
+        except Exception as e:
+            QMessageBox.warning(self, "启用失败", str(e))
+
+    def _add_row(self, entry=None):
+        try:
+            rec = {}
+            w = QWidget()
+            v = QVBoxLayout(w)
+            v.setContentsMargins(8, 6, 8, 6)
+            v.setSpacing(3)
+
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            combo = ComboBox()
+            keys = [a.get("key") for a in self._apps]
+            for a in self._apps:
+                combo.addItem(str(a.get("display") or a.get("key")), userData=a.get("key"))
+            key = str((entry or {}).get("key") or "")
+            if key in keys:
+                combo.setCurrentIndex(keys.index(key))
+            elif key:
+                combo.addItem("%s（已不在列表）" % key, userData=key)
+                combo.setCurrentIndex(combo.count() - 1)
+            top.addWidget(combo)
+
+            tf = LineEdit()
+            tf.setFixedWidth(88)
+            tf.setPlaceholderText("07:30")
+            tf.setText(str((entry or {}).get("time") or "08:00"))
+            top.addWidget(tf)
+
+            del_btn = PushButton("删除")
+            del_btn.setFixedSize(60, 28)
+            del_btn.setCursor(Qt.PointingHandCursor)
+            top.addWidget(del_btn)
+            top.addStretch(1)
+            v.addLayout(top)
+
+            dr = QHBoxLayout()
+            dr.setSpacing(2)
+            try:
+                prev = _schedule.normalize_days((entry or {}).get("days") or [])
+            except Exception:
+                prev = set()
+            checks = []
+            for label, idx2 in self._DAYS:
+                cb = CheckBox(label)
+                cb.setChecked(idx2 in prev)
+                dr.addWidget(cb)
+                checks.append((cb, idx2))
+            dr.addStretch(1)
+            v.addLayout(dr)
+
+            rec.update({"widget": w, "combo": combo, "time": tf, "day_checks": checks})
+            del_btn.clicked.connect(lambda: self._remove_row(rec))
+            self.rows_box.addWidget(w)
+            self._rows.append(rec)
+            self._refresh_next_label()
+        except Exception:
+            pass
+
+    def _remove_row(self, rec):
+        try:
+            self._rows.remove(rec)
+            self.rows_box.removeWidget(rec.get("widget"))
+            rec.get("widget").deleteLater()
+        except Exception:
+            pass
+        self._refresh_next_label()
+
+    def _collect_entries(self, show_errors=True):
+        out = []
+        for rec in self._rows:
+            key = str(rec["combo"].currentData() or "")
+            tod = _schedule.parse_time_of_day(rec["time"].text()) if _schedule else None
+            if tod is None:
+                if show_errors:
+                    QMessageBox.warning(self, "时间无效", "请按 HH:MM 填时间，例如 07:30")
+                return None
+            days = []
+            for cb, idx in rec["day_checks"]:
+                if cb.isChecked():
+                    days.append(_schedule.DAY_NAMES[idx])
+            if not days:
+                if show_errors:
+                    QMessageBox.warning(self, "没选星期", "每条定时至少勾一天。")
+                return None
+            out.append({"key": key, "time": "%02d:%02d" % tod,
+                        "days": days, "enabled": True})
+        return out
+
+    def _refresh_next_label(self):
+        try:
+            if _schedule is None:
+                return
+            entries = self._collect_entries(show_errors=False) or []
+            if not entries:
+                self.next_lbl.setText("还没有定时。")
+                return
+            nxt = _schedule.next_run(entries, datetime.now())
+            if nxt:
+                self.next_lbl.setText(
+                    "下次运行：%s 周%s %s" % (
+                        nxt.strftime("%m-%d"),
+                        "一二三四五六日"[nxt.weekday()],
+                        nxt.strftime("%H:%M")))
+            else:
+                self.next_lbl.setText("没有有效的定时。")
+        except Exception:
+            pass
+
+    def _on_save(self):
+        entries = self._collect_entries()
+        if entries is None:
+            return
+        try:
+            cfg = _load_cfg_safe()
+            sch = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else {}
+            sch = dict(sch)
+            sch["enabled"] = bool(self.enabled_chk.isChecked())
+            sch["entries"] = entries
+            sch["wake_to_run"] = bool(self.wake_chk.isChecked())
+            sch["wake_lead_minutes"] = int(self.lead_combo.currentData() or 5)
+            sch.setdefault("daily_reset_hour", 5)
+            if not isinstance(sch.get("last_fired"), dict):
+                sch["last_fired"] = {}
+            _schedule.mark_due_as_fired(sch, datetime.now())  # 刚设完别立刻跑
+            cfg["schedule"] = sch
+            if not _save_cfg_file(cfg):
+                QMessageBox.warning(self, "保存失败", "写 config.json 失败")
+                return
+            ok, err = _schedule.sync_wake_task(
+                entries, sch["wake_lead_minutes"], sch["wake_to_run"], sch["enabled"])
+            if not ok and sch["enabled"]:
+                QMessageBox.warning(
+                    self, "唤醒任务失败",
+                    "定时已保存，但写 Windows 计划任务失败：\n%s\n\n不影响到点启动"
+                    "（只要启动器当时开着）。" % (err or ""))
+            self.accept()
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", str(e))
+
+
 class SettingsPage(QWidget):
     """设置页：MirrorChyan CDK + 万载云反代域名的常驻表单。
 
@@ -14740,6 +15037,29 @@ class SettingsPage(QWidget):
             _resolve_install_root(cfg.get("install_root", "")) or "")
         self._refresh_root_card()
         self._refresh_installed_list()
+
+        # ===== 定时运行（第 2 批，从 ok-manager 移植）=====
+        root.addSpacing(10)
+        root.addWidget(StrongBodyLabel("定时运行"))
+        _sched_tip = CaptionLabel(
+            "按周计划自动启动选定的助手：到点自动启动，可提前唤醒电脑；"
+            "临近运行和运行期间保持电脑不睡眠。")
+        _sched_tip.setWordWrap(True)
+        root.addWidget(_sched_tip)
+        _srow = QHBoxLayout()
+        _srow.setSpacing(8)
+        self.schedule_btn = PushButton("定时运行设置…")
+        self.schedule_btn.setFixedHeight(34)
+        self.schedule_btn.setCursor(Qt.PointingHandCursor)
+        self.schedule_btn.clicked.connect(self._on_schedule)
+        _srow.addWidget(self.schedule_btn)
+        _srow.addStretch(1)
+        root.addLayout(_srow)
+        self.schedule_summary = CaptionLabel("")
+        self.schedule_summary.setWordWrap(True)
+        self.schedule_summary.setStyleSheet("color:#888780; font-size:11px;")
+        root.addWidget(self.schedule_summary)
+        self._refresh_schedule_summary()
 
         root.addSpacing(10)
         root.addWidget(StrongBodyLabel("MirrorChyan CDK"))
@@ -15582,6 +15902,39 @@ class SettingsPage(QWidget):
         self.self_dl_btn.setEnabled(True)
         self.self_dl_btn.setText("下载新版")
         QMessageBox.warning(self, "下载失败", msg)
+
+    def _on_schedule(self):
+        """打开定时运行设置窗。"""
+        if _schedule is None:
+            QMessageBox.information(self, "定时运行", "定时运行模块缺失（launcher_schedule/）。")
+            return
+        try:
+            dlg = ScheduleDialog(self.window())
+            if dlg.exec():
+                self._refresh_schedule_summary()
+        except Exception as e:
+            QMessageBox.warning(self, "定时运行", str(e))
+
+    def _refresh_schedule_summary(self):
+        try:
+            sch = (self._read_cfg().get("schedule") or {})
+            if not isinstance(sch, dict) or not sch.get("enabled"):
+                self.schedule_summary.setText("未启用")
+                return
+            entries = sch.get("entries") or []
+            if not entries:
+                self.schedule_summary.setText("已启用，但还没有添加定时")
+                return
+            nxt = _schedule.next_run(entries, datetime.now()) if _schedule else None
+            if nxt:
+                self.schedule_summary.setText(
+                    "已启用 · 共 %d 条 · 下次：%s 周%s %s" % (
+                        len(entries), nxt.strftime("%m-%d"),
+                        "一二三四五六日"[nxt.weekday()], nxt.strftime("%H:%M")))
+            else:
+                self.schedule_summary.setText("已启用 · 共 %d 条" % len(entries))
+        except Exception:
+            pass
 
     def _cfg_path(self):
         return os.path.join(LAUNCHER_DIR, "config.json")
@@ -17711,6 +18064,98 @@ class Launcher(QWidget):
         # 全部就绪，不会出现「半张卡没刷到」的错位。
         heartbeat().start()
 
+        # 定时运行：独立 QTimer（心跳在窗口最小化时会停，但定时必须照常跑）
+        self._sched_pre_keepawake = None
+        self._sched_timer = QTimer(self)
+        self._sched_timer.setInterval(5000)
+        self._sched_timer.timeout.connect(self._evaluate_schedule)
+        self._sched_timer.start()
+        QTimer.singleShot(4000, self._sync_wake_task_quiet)
+
+    # ===== 定时运行与电源管理（第 2 批，从 ok-manager 移植）=====
+    def _evaluate_schedule(self):
+        """每 5 秒：到点就启动对应助手；临近运行/运行中保持电脑不睡。
+
+        一切异常静默 —— 定时是加分项，绝不能影响启动器正常用。
+        """
+        if _schedule is None:
+            return
+        try:
+            cfg = _load_cfg_safe()
+            sch = cfg.get("schedule") or {}
+            if not isinstance(sch, dict):
+                return
+            entries = sch.get("entries") or []
+            enabled = bool(sch.get("enabled"))
+            now = datetime.now()
+
+            # ① 临近运行：提前进入「不睡」状态（被唤醒后 Windows 几分钟又会睡回去）
+            try:
+                lead = int(sch.get("wake_lead_minutes") or 5)
+            except Exception:
+                lead = 5
+            nxt = _schedule.next_run(entries, now) if (enabled and entries) else None
+            waiting = bool(nxt and _schedule.is_awaiting_run(
+                nxt, now, timedelta(minutes=max(lead, 1) + 2)))
+            if waiting:
+                if getattr(self, "_sched_pre_keepawake", None) is None:
+                    try:
+                        self._sched_pre_keepawake = _schedule.KeepAwake("scheduled-run")
+                    except Exception:
+                        pass
+            elif getattr(self, "_sched_pre_keepawake", None) is not None:
+                try:
+                    self._sched_pre_keepawake.release()
+                except Exception:
+                    pass
+                self._sched_pre_keepawake = None
+
+            # ② 到点 / 漏跑补一次（7 天内只补最近一个点）
+            if not enabled or not entries:
+                return
+            last = sch.get("last_fired") or {}
+            due = _schedule.find_due_slots(entries, now, last)
+            if not due:
+                return
+            if not isinstance(sch.get("last_fired"), dict):
+                sch["last_fired"] = {}
+            fired = False
+            for entry, slot in due:
+                key = str(entry.get("key") or "")
+                sch["last_fired"][key] = _schedule.format_slot(slot)
+                fired = True
+                card = self.cards.get(key)
+                if card is None:
+                    continue
+                try:
+                    if card._is_process_running():
+                        continue          # 已在跑：算这次已触发，不重复拉起
+                    card.launch_app()
+                except Exception:
+                    pass
+            if fired:
+                cfg["schedule"] = sch
+                _save_cfg_file(cfg)
+        except Exception:
+            pass
+
+    def _sync_wake_task_quiet(self):
+        """启动时把 config.schedule 同步成 Windows 唤醒任务（失败静默）。"""
+        if _schedule is None:
+            return
+        try:
+            sch = _load_cfg_safe().get("schedule") or {}
+            if not isinstance(sch, dict):
+                return
+            _schedule.sync_wake_task(
+                sch.get("entries") or [],
+                int(sch.get("wake_lead_minutes") or 5),
+                bool(sch.get("wake_to_run")),
+                bool(sch.get("enabled")),
+            )
+        except Exception:
+            pass
+
     def resizeEvent(self, event):
         """窗口宽度变化 → 侧栏自适应（窄收图标列、宽复图标+名字）。
 
@@ -18177,12 +18622,16 @@ class SingleInstanceGuard(QObject):
             except Exception:
                 pass
 
-    def try_acquire(self):
-        """True=我是第一个实例（已开始监听）；False=已有实例（已发出唤醒请求）。"""
+    def try_acquire(self, msg="activate"):
+        """True=我是第一个实例（已开始监听）；False=已有实例（已发出唤醒请求）。
+
+        msg：发给已有实例的信号。默认 "activate"（把窗口叫到前台）；
+        唤醒任务用 "wake"（只叫它查一遍定时，不弹窗）。
+        """
         if self._try_lock_file():
             self.start_listener()
             return True
-        self.notify_existing("activate")
+        self.notify_existing(msg)
         return False
 
     def _on_new_connection(self):
@@ -18273,17 +18722,21 @@ def main():
     app.setStyle("Fusion")
     setTheme(Theme.AUTO)
 
+    # --wake：Windows 唤醒任务在定时前拉起的（只叫醒定时检查，不抢窗口）
+    is_wake = "--wake" in sys.argv[1:]
+
     # 单实例：已有窗口在跑就把请求转过去并退出，绝不起第二个心跳/扫描/后端。
     # 环境变量 LAUNCHER_ALLOW_MULTI=1 可临时允许多开（排查问题时用）。
     guard = None
     if not os.environ.get("LAUNCHER_ALLOW_MULTI"):
         guard = SingleInstanceGuard()
-        if not guard.try_acquire():
+        if not guard.try_acquire("wake" if is_wake else "activate"):
             # 第一实例收到后会把窗口置前；这里什么都不用做，静默退出即可
             sys.exit(0)
 
     win = Launcher()
-    win.show()
+    if not is_wake:
+        win.show()
 
     # 首次启动：问一次要不要发匿名日志（延迟到窗口出来后再弹，别挡启动）。
     # 问完再 report_ping —— 顺序很重要：没问过之前一条都不发，
@@ -18302,14 +18755,21 @@ def main():
 
     # 第二实例被点开时：把已有窗口从最小化恢复、置前、抢焦点
     if guard is not None:
-        def _activate(_msg=""):
+        def _on_guard_signal(_msg=""):
+            # 唤醒任务（--wake）只叫醒定时检查，不把窗口弹到前台打扰人
+            if str(_msg or "").strip() == "wake":
+                try:
+                    win._evaluate_schedule()
+                except Exception:
+                    pass
+                return
             try:
                 # 托盘隐藏态下再双击 exe 也要能唤起（只 raise 不 show 的
                 # 旧写法对隐藏窗口无效——实测踩过）
                 win.restore_window()
             except Exception:
                 pass
-        guard.signalled.connect(_activate)
+        guard.signalled.connect(_on_guard_signal)
         app.aboutToQuit.connect(guard.release)
 
     # 退出兜底：非经 Launcher.closeEvent 的路径（如 app.quit()）也要回收线程

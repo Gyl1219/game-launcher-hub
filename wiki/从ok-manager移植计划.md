@@ -150,3 +150,10 @@ D:\OKApps\launcher\
 2. **子会话搬不搬？** 我建议不搬（AUTO-MAS 已提供）；你要自己当宿主我就排第 4 批。
 3. **代码拆不拆模块？** 我建议拆（尤其第 1 批有 5 个组件）。
 4. **报告存哪、留多久？** ok-manager 用 `logs/reports/` + 7 天保留；你项目 `logs/` 已有一套命名，建议沿用：`logs/reports/<key>/<时间戳>/report.html` + `frames/`。
+
+---
+
+## 完成记录
+
+- 2026-12-13：第 1 批 运行报告体系 → `launcher_reports/`（v1.6.0 已发）
+- 2026-12-14：第 2 批 定时运行与电源管理 → `launcher_schedule/`（`planner.py` / `daily_reset.py` / `win32.py`）+ 设置页「定时运行设置…」+ 启动器 `--wake` 入口
