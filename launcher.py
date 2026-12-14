@@ -62,7 +62,7 @@ from qfluentwidgets import (
     FluentIcon, IndeterminateProgressBar,
     LineEdit, InfoBar, InfoBarPosition, RoundMenu, Action,
     TransparentToolButton, SearchLineEdit, SegmentedWidget, CheckBox,
-    RadioButton,
+    RadioButton, themeColor, isDarkTheme,
 )
 
 
@@ -14944,36 +14944,225 @@ class ScheduleDialog(QDialog):
             QMessageBox.warning(self, "保存失败", str(e))
 
 
+def _nav_bg():
+    """设置页导航栏底色（跟随明暗主题）。"""
+    return "#232329" if isDarkTheme() else "#f5f5f7"
+
+
+def _nav_border():
+    """导航栏右边线颜色（跟随明暗主题）。"""
+    return "rgba(255,255,255,0.06)" if isDarkTheme() else "rgba(0,0,0,0.06)"
+
+
+def _nav_fg(dark=False, dim=False):
+    """导航文字颜色（跟随明暗主题）。dark=选中态加粗用。"""
+    if dim:
+        return "#8a8d96" if isDarkTheme() else "#888780"
+    if dark:
+        return "#ffffff" if isDarkTheme() else "#202020"
+    return "#c9ccd4" if isDarkTheme() else "#5a5d66"
+
+
+class SettingsNavItem(QWidget):
+    """设置页左侧导航的一行：图标 + 文字，选中态用主题色高亮。"""
+
+    clicked = Signal(str)
+
+    def __init__(self, key, text, icon):
+        super().__init__()
+        self.key = key
+        self.setCursor(Qt.PointingHandCursor)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 0, 10, 0)
+        lay.setSpacing(9)
+
+        self._icon = IconWidget(icon)
+        self._icon.setFixedSize(18, 18)
+        lay.addWidget(self._icon)
+
+        self._label = QLabel(text)
+        lay.addWidget(self._label)
+        lay.addStretch(1)
+
+        self.setFixedHeight(34)
+        self._selected = False
+        self.set_selected(False)
+
+    def mouseReleaseEvent(self, e):
+        self.clicked.emit(self.key)
+        super().mouseReleaseEvent(e)
+
+    def set_selected(self, on):
+        self._selected = bool(on)
+        accent = QColor(themeColor())
+        accent.setAlpha(60 if on else 0)
+        bg = accent.name(QColor.HexArgb)
+        if on:
+            self.setStyleSheet(
+                "SettingsNavItem { background:%s; border-radius:6px; }" % bg)
+            self._label.setStyleSheet(
+                "color:%s; font-size:13px; font-weight:600; background:transparent;"
+                % _nav_fg(dark=True))
+        else:
+            self.setStyleSheet(
+                "SettingsNavItem { background:transparent; border-radius:6px; }"
+                "SettingsNavItem:hover { background:rgba(127,127,127,0.12); }")
+            self._label.setStyleSheet(
+                "color:%s; font-size:13px; background:transparent;"
+                % _nav_fg(dark=False))
+
+
+class SettingsNav(QWidget):
+    """设置页左侧分类导航。
+
+    自己画而不用 qfluentwidgets 的 NavigationPanel：那个组件依赖 FluentWindow 的
+    路由机制，这里只需要一个静态的「分类列表」，自绘更可控也更轻。
+    """
+
+    sig_changed = Signal(str)
+
+    def __init__(self, items):
+        super().__init__()
+        self._buttons = {}
+        self.setFixedWidth(176)
+        # 底色与右边线：让导航栏和右侧内容区分开（深色下与主窗口侧栏同色）
+        self.setStyleSheet(
+            "SettingsNav { background:%s; border-right:1px solid %s; }"
+            % (_nav_bg(), _nav_border()))
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 14, 8, 12)
+        lay.setSpacing(2)
+
+        for key, text, icon in items:
+            btn = SettingsNavItem(key, text, icon)
+            btn.clicked.connect(self._on_click)
+            lay.addWidget(btn)
+            self._buttons[key] = btn
+
+        lay.addStretch(1)
+
+        self._ver = CaptionLabel("版本 v%s" % APP_VERSION)
+        self._ver.setStyleSheet(
+            "color:%s; font-size:11px; background:transparent;"
+            % _nav_fg(dark=False, dim=True))
+        lay.addWidget(self._ver)
+
+    def _on_click(self, key):
+        self.select(key)
+        self.sig_changed.emit(key)
+
+    def select(self, key):
+        for k, b in self._buttons.items():
+            b.set_selected(k == key)
+
+    def current(self):
+        for k, b in self._buttons.items():
+            if b._selected:
+                return k
+        return ""
+
+
 class SettingsPage(QWidget):
-    """设置页：MirrorChyan CDK + 万载云反代域名的常驻表单。
+    """设置页：左侧分类导航 + 右侧分区内容（常驻表单，读写同一个 config.json）。
+
+    为什么改成分区：设置项已经多到一条长滚动条里根本找不到（安装位置、下载源、
+    定时运行、更新、诊断与隐私、账号与工具全混在一起）。改成左栏切分类、右栏
+    只显示当前分类，和主窗口侧栏一个思路。
 
     取代原来「连弹两个 QInputDialog」的 open_settings，读写的是同一个 config.json。
     """
 
+    SECTIONS = (
+        ("general", "常规", FluentIcon.HOME),
+        ("download", "下载源", FluentIcon.CLOUD_DOWNLOAD),
+        ("schedule", "定时运行", FluentIcon.CALENDAR),
+        ("update", "更新", FluentIcon.UPDATE),
+        ("privacy", "诊断与隐私", FluentIcon.INFO),
+        ("account", "账号与工具", FluentIcon.PEOPLE),
+    )
+
     def __init__(self):
         super().__init__()
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 22)
-        root.setSpacing(12)
-        root.setAlignment(Qt.AlignTop)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        title = StrongBodyLabel("设置")
-        title.setStyleSheet("font-size:20px; font-weight:700;")
-        root.addWidget(title)
+        self._nav = SettingsNav(self.SECTIONS)
+        self._nav.sig_changed.connect(self._on_nav_changed)
+        outer.addWidget(self._nav)
+
+        self._stack = QStackedWidget()
+        outer.addWidget(self._stack, 1)
 
         cfg = self._read_cfg()
+        lays = {}
+        self._page_index = {}
+        for idx, (key, title, _icon) in enumerate(self.SECTIONS):
+            page, lay = self._new_section(title)
+            lays[key] = lay
+            self._page_index[key] = idx
+            self._stack.addWidget(page)
 
-        # ===== 安装位置（全局 install_root）=====
+        self._build_general(lays["general"], cfg)
+        self._build_download(lays["download"], cfg)
+        self._build_schedule(lays["schedule"], cfg)
+        self._build_update(lays["update"], cfg)
+        self._build_privacy(lays["privacy"], cfg)
+        self._build_account(lays["account"], cfg)
+
+        self._nav.select("general")
+        self._stack.setCurrentIndex(0)
+
+        # 线程句柄：页面常驻，worker 必须挂在 self 上防被 GC
+        self._self_worker = None
+        self._self_dl_worker = None
+        self._self_info = None
+        self._gh_worker = None
+
+    # ---------- 分区骨架 ----------
+    def _new_section(self, title):
+        """建一个分区页，返回 (滚动页 widget, 内容布局)。"""
+        holder = QWidget()
+        hl = QVBoxLayout(holder)
+        hl.setContentsMargins(28, 22, 28, 22)
+        hl.setSpacing(14)
+
+        head = StrongBodyLabel(title)
+        head.setStyleSheet("font-size:18px; font-weight:700;")
+        hl.addWidget(head)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(12)
+        hl.addWidget(body)
+        hl.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(holder)
+        return scroll, lay
+
+    def _on_nav_changed(self, key):
+        idx = self._page_index.get(key)
+        if idx is not None:
+            self._stack.setCurrentIndex(idx)
+
+    # ---------- 常规：安装位置 / 已安装助手 / 关闭窗口 ----------
+    def _build_general(self, lay, cfg):
         # 形态借鉴 TapTap / WeGame：上面一张「盘符 + 可用/总空间」卡片，
         # 下面是路径行（输入框 + 浏览 + 打开），最后列出已装助手各自的实际目录。
         # 改这里只影响「之后新装的助手」，不会搬动已装好的——这点必须写清楚。
-        root.addSpacing(4)
-        root.addWidget(StrongBodyLabel("安装位置"))
+        lay.addWidget(StrongBodyLabel("安装位置"))
         tip0 = CaptionLabel(
             "新装的助手会放到这个目录下（各助手再按自己的子目录分开）。"
             "改动只影响之后的安装，已装好的不会自动搬家。")
         tip0.setWordWrap(True)
-        root.addWidget(tip0)
+        lay.addWidget(tip0)
 
         self._root_card = CardWidget()
         self._root_card.setMinimumHeight(64)  # 防滚动容器把卡片压成一条线
@@ -14998,7 +15187,7 @@ class SettingsPage(QWidget):
         self._free_label = StrongBodyLabel("")
         self._free_label.setStyleSheet("font-size:15px; font-weight:700;")
         cl.addWidget(self._free_label)
-        root.addWidget(self._root_card)
+        lay.addWidget(self._root_card)
 
         # 路径行：输入框 + 浏览 + 打开
         row_p = QHBoxLayout()
@@ -15018,89 +15207,118 @@ class SettingsPage(QWidget):
         self.root_open_btn.setCursor(Qt.PointingHandCursor)
         self.root_open_btn.clicked.connect(self._on_open_root)
         row_p.addWidget(self.root_open_btn)
-        root.addLayout(row_p)
+        lay.addLayout(row_p)
 
         self._root_msg = CaptionLabel("")
         self._root_msg.setWordWrap(True)
         self._root_msg.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self._root_msg)
+        lay.addWidget(self._root_msg)
 
         # 已安装助手各自的实际目录（TapTap 的「已安装游戏 + 路径」列表）
-        root.addSpacing(6)
+        lay.addSpacing(6)
         self._installed_title = StrongBodyLabel("已安装助手")
-        root.addWidget(self._installed_title)
+        lay.addWidget(self._installed_title)
         self._installed_list = QVBoxLayout()
         self._installed_list.setSpacing(2)
-        root.addLayout(self._installed_list)
+        lay.addLayout(self._installed_list)
 
         self.root_edit.setText(
             _resolve_install_root(cfg.get("install_root", "")) or "")
         self._refresh_root_card()
         self._refresh_installed_list()
 
-        # ===== 定时运行（第 2 批，从 ok-manager 移植）=====
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("定时运行"))
-        _sched_tip = CaptionLabel(
-            "按周计划自动启动选定的助手：到点自动启动，可提前唤醒电脑；"
-            "临近运行和运行期间保持电脑不睡眠。")
-        _sched_tip.setWordWrap(True)
-        root.addWidget(_sched_tip)
-        _srow = QHBoxLayout()
-        _srow.setSpacing(8)
-        self.schedule_btn = PushButton("定时运行设置…")
-        self.schedule_btn.setFixedHeight(34)
-        self.schedule_btn.setCursor(Qt.PointingHandCursor)
-        self.schedule_btn.clicked.connect(self._on_schedule)
-        _srow.addWidget(self.schedule_btn)
-        _srow.addStretch(1)
-        root.addLayout(_srow)
-        self.schedule_summary = CaptionLabel("")
-        self.schedule_summary.setWordWrap(True)
-        self.schedule_summary.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.schedule_summary)
-        self._refresh_schedule_summary()
+        # 关闭窗口（用户定稿）：与关窗选择框共用 tray_close_action，
+        # 「每次询问」= 清掉记忆，关窗恢复弹选择框
+        lay.addSpacing(10)
+        ca_row = QHBoxLayout()
+        ca_lbl = CaptionLabel("关闭窗口")
+        ca_lbl.setStyleSheet("color:#888780; font-size:12px;")
+        ca_row.addWidget(ca_lbl)
+        ca_row.addStretch(1)
+        self.close_action_seg = SegmentedWidget()
+        for _k, _label in (("ask", "每次询问"), ("hide", "隐藏到托盘"),
+                           ("exit", "直接退出")):
+            self.close_action_seg.addItem(_k, _label)
+        _ca = str(cfg.get("tray_close_action") or "")
+        self.close_action_seg.setCurrentItem(
+            _ca if _ca in ("hide", "exit") else "ask")
+        self.close_action_seg.currentItemChanged.connect(self._save_close_action)
+        ca_row.addWidget(self.close_action_seg)
+        lay.addLayout(ca_row)
 
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("MirrorChyan CDK"))
-        tip1 = CaptionLabel(
-            "填写后，一键安装/更新会优先走国内加速源。到 mirrorchyan.com 登录，"
-            "在「我的 CDK」处获取。留空 = 不启用，走 cnb.cool / GitHub 回退。")
-        tip1.setWordWrap(True)
-        root.addWidget(tip1)
-        self.cdk_edit = LineEdit()
-        self.cdk_edit.setPlaceholderText("留空表示不启用 MirrorChyan")
-        self.cdk_edit.setText((cfg.get("mirrorchyan_cdk") or "").strip())
-        self.cdk_edit.setFixedHeight(34)
-        root.addWidget(self.cdk_edit)
-
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("万载云反代域名"))
-        tip2 = CaptionLabel(
-            "免登录免 key 的 GitHub 反代，覆盖全部游戏。主域名失效时可改成其它可用节点，"
-            "留空 = 用内置默认域名（https://github.top-host.top/）。")
-        tip2.setWordWrap(True)
-        root.addWidget(tip2)
-        self.wz_edit = LineEdit()
-        self.wz_edit.setPlaceholderText("默认 https://github.top-host.top/")
-        self.wz_edit.setText((cfg.get("wanzaiyun_proxy") or "").strip())
-        self.wz_edit.setFixedHeight(34)
-        root.addWidget(self.wz_edit)
-
-        root.addSpacing(8)
+        # 「保存」写 config.json（安装位置 / 下载源都归它管）
+        lay.addSpacing(8)
         self.save_btn = PushButton("保存")
         self.save_btn.setFixedSize(120, 34)
         self.save_btn.setCursor(Qt.PointingHandCursor)
         self.save_btn.clicked.connect(self._on_save)
-        root.addWidget(self.save_btn)
-        root.addStretch(1)
+        lay.addWidget(self.save_btn, 0, Qt.AlignLeft)
 
-        # ===== 启动器自身更新 =====
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("检查更新"))
+    # ---------- 下载源：MirrorChyan / 万载云 ----------
+    def _build_download(self, lay, cfg):
+        lay.addWidget(StrongBodyLabel("MirrorChyan CDK"))
+        tip1 = CaptionLabel(
+            "填写后，一键安装/更新会优先走国内加速源。到 mirrorchyan.com 登录，"
+            "在「我的 CDK」处获取。留空 = 不启用，走 cnb.cool / GitHub 回退。")
+        tip1.setWordWrap(True)
+        lay.addWidget(tip1)
+        self.cdk_edit = LineEdit()
+        self.cdk_edit.setPlaceholderText("留空表示不启用 MirrorChyan")
+        self.cdk_edit.setText((cfg.get("mirrorchyan_cdk") or "").strip())
+        self.cdk_edit.setFixedHeight(34)
+        lay.addWidget(self.cdk_edit)
+
+        lay.addSpacing(10)
+        lay.addWidget(StrongBodyLabel("万载云反代域名"))
+        tip2 = CaptionLabel(
+            "免登录免 key 的 GitHub 反代，覆盖全部游戏。主域名失效时可改成其它可用节点，"
+            "留空 = 用内置默认域名（https://github.top-host.top/）。")
+        tip2.setWordWrap(True)
+        lay.addWidget(tip2)
+        self.wz_edit = LineEdit()
+        self.wz_edit.setPlaceholderText("默认 https://github.top-host.top/")
+        self.wz_edit.setText((cfg.get("wanzaiyun_proxy") or "").strip())
+        self.wz_edit.setFixedHeight(34)
+        lay.addWidget(self.wz_edit)
+
+        lay.addSpacing(8)
+        save_btn2 = PushButton("保存")
+        save_btn2.setFixedSize(120, 34)
+        save_btn2.setCursor(Qt.PointingHandCursor)
+        save_btn2.clicked.connect(self._on_save)
+        lay.addWidget(save_btn2, 0, Qt.AlignLeft)
+
+    # ---------- 定时运行 ----------
+    def _build_schedule(self, lay, cfg):
+        lay.addWidget(StrongBodyLabel("定时运行"))
+        tip = CaptionLabel(
+            "按周计划自动启动选定的助手：到点自动启动，可提前唤醒电脑；"
+            "临近运行和运行期间保持电脑不睡眠。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        self.schedule_btn = PushButton("定时运行设置…")
+        self.schedule_btn.setFixedHeight(34)
+        self.schedule_btn.setCursor(Qt.PointingHandCursor)
+        self.schedule_btn.clicked.connect(self._on_schedule)
+        srow.addWidget(self.schedule_btn)
+        srow.addStretch(1)
+        lay.addLayout(srow)
+
+        self.schedule_summary = CaptionLabel("")
+        self.schedule_summary.setWordWrap(True)
+        self.schedule_summary.setStyleSheet("color:#888780; font-size:11px;")
+        lay.addWidget(self.schedule_summary)
+        self._refresh_schedule_summary()
+
+    # ---------- 更新：启动器自身 + 检查间隔 ----------
+    def _build_update(self, lay, cfg):
+        lay.addWidget(StrongBodyLabel("检查更新"))
         self.self_ver_label = CaptionLabel("当前版本 v%s" % APP_VERSION)
         self.self_ver_label.setWordWrap(True)
-        root.addWidget(self.self_ver_label)
+        lay.addWidget(self.self_ver_label)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
@@ -15116,80 +15334,23 @@ class SettingsPage(QWidget):
             "默认只提示正式版。勾上后，预发布（测试版）也会被视为可更新版本。")
         btn_row.addWidget(self.self_pre_chk)
         btn_row.addStretch(1)
-        root.addLayout(btn_row)
+        lay.addLayout(btn_row)
 
         self.self_dl_btn = PushButton("下载新版")
         self.self_dl_btn.setFixedSize(110, 34)
         self.self_dl_btn.setCursor(Qt.PointingHandCursor)
         self.self_dl_btn.setEnabled(False)
         self.self_dl_btn.clicked.connect(self._on_self_download)
-        root.addWidget(self.self_dl_btn, 0, Qt.AlignLeft)
+        lay.addWidget(self.self_dl_btn, 0, Qt.AlignLeft)
 
         self.self_dl_bar = IndeterminateProgressBar()
         self.self_dl_bar.setFixedHeight(4)
         self.self_dl_bar.setVisible(False)
-        root.addWidget(self.self_dl_bar)
-
-        # ===== 导出诊断包（给作者排障用）=====
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("导出诊断包"))
-        exp_tip = CaptionLabel(
-            "把最近的日志与运行报告（截图 + HTML）打成一个 .7z，方便发给作者排障。"
-            "默认只含最近 1 天，超过 20 MB 会自动裁剪最老的内容。")
-        exp_tip.setWordWrap(True)
-        root.addWidget(exp_tip)
-        self.export_btn = PushButton("导出诊断包")
-        self.export_btn.setFixedSize(120, 34)
-        self.export_btn.setCursor(Qt.PointingHandCursor)
-        self.export_btn.clicked.connect(self._on_export_diag)
-        root.addWidget(self.export_btn, 0, Qt.AlignLeft)
-        self.export_tip = CaptionLabel("")
-        self.export_tip.setWordWrap(True)
-        self.export_tip.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.export_tip)
-
-        # 版本号固定钉在页脚：报 bug 时能说清自己在跑哪个版本（不占标题栏）
-        ver = CaptionLabel("版本 v%s" % APP_VERSION)
-        ver.setStyleSheet("color:#888780; font-size:11px;")
-        ver.setAlignment(Qt.AlignLeft)
-        root.addWidget(ver)
-
-        # ===== 匿名错误上报 =====
-        root.addSpacing(10)
-        root.addWidget(StrongBodyLabel("匿名错误上报"))
-        tip_t = CaptionLabel(
-            "开启后，程序崩溃时会把「版本号 + 错误类型 + 调用栈」发给作者，用于修 bug。"
-            "路径、用户名、CDK、邮箱在发送前一律替换成占位符。默认关闭。\n"
-            "注意：还需在 config.json 填 telemetry.endpoint 才会真的发送；"
-            "没填的话数据只会落在本地 logs/error.log。可用下面的「发送测试上报」自检链路。")
-        tip_t.setWordWrap(True)
-        root.addWidget(tip_t)
-
-        tcfg = self._read_cfg().get("telemetry") or {}
-        self.tele_chk = CheckBox("允许匿名上报错误（帮助改进）")
-        self.tele_chk.setCursor(Qt.PointingHandCursor)
-        self.tele_chk.setChecked(bool(tcfg.get("enabled")))
-        self.tele_chk.stateChanged.connect(self._on_tele_toggle)
-        root.addWidget(self.tele_chk)
-
-        self.tele_ping_chk = CheckBox("同时发送启动计数（统计有多少人在用）")
-        self.tele_ping_chk.setCursor(Qt.PointingHandCursor)
-        self.tele_ping_chk.setChecked(bool(tcfg.get("ping")))
-        self.tele_ping_chk.setEnabled(bool(tcfg.get("enabled")))
-        self.tele_ping_chk.stateChanged.connect(self._on_tele_toggle)
-        root.addWidget(self.tele_ping_chk)
-
-        self.tele_tip = CaptionLabel("")
-        self.tele_tip.setWordWrap(True)
-        self.tele_tip.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.tele_tip)
-        self._refresh_tele_tip()
-
-        # 关窗行为改由关闭时的选择框 + 「不再提醒」管理（tray_close_action），
-        # 设置页不再放开关 —— 避免两处状态不同步。
+        lay.addWidget(self.self_dl_bar)
 
         # 检查间隔（用户定稿，对齐 Magpie）：更新缓存的可信窗口，
         # 窗口内重启不再发 git fetch / API 请求
+        lay.addSpacing(10)
         iv_row = QHBoxLayout()
         iv_lbl = CaptionLabel("检查间隔")
         iv_lbl.setStyleSheet("color:#888780; font-size:12px;")
@@ -15199,30 +15360,60 @@ class SettingsPage(QWidget):
         for _k, _label in (("30", "30 分钟"), ("60", "1 小时"),
                            ("360", "6 小时"), ("1440", "24 小时")):
             self.interval_seg.addItem(_k, _label)
-        _cur = str(self._read_cfg().get("update_check_interval_min") or 30)
+        _cur = str(cfg.get("update_check_interval_min") or 30)
         self.interval_seg.setCurrentItem(
             _cur if _cur in ("30", "60", "360", "1440") else "30")
         self.interval_seg.currentItemChanged.connect(self._save_check_interval)
         iv_row.addWidget(self.interval_seg)
-        root.addLayout(iv_row)
+        lay.addLayout(iv_row)
 
-        # 关闭窗口（用户定稿）：与关窗选择框共用 tray_close_action，
-        # 「每次询问」= 清掉记忆，关窗恢复弹选择框
-        ca_row = QHBoxLayout()
-        ca_lbl = CaptionLabel("关闭窗口")
-        ca_lbl.setStyleSheet("color:#888780; font-size:12px;")
-        ca_row.addWidget(ca_lbl)
-        ca_row.addStretch(1)
-        self.close_action_seg = SegmentedWidget()
-        for _k, _label in (("ask", "每次询问"), ("hide", "隐藏到托盘"),
-                           ("exit", "直接退出")):
-            self.close_action_seg.addItem(_k, _label)
-        _ca = str(self._read_cfg().get("tray_close_action") or "")
-        self.close_action_seg.setCurrentItem(
-            _ca if _ca in ("hide", "exit") else "ask")
-        self.close_action_seg.currentItemChanged.connect(self._save_close_action)
-        ca_row.addWidget(self.close_action_seg)
-        root.addLayout(ca_row)
+    # ---------- 诊断与隐私：诊断包 + 匿名上报 ----------
+    def _build_privacy(self, lay, cfg):
+        lay.addWidget(StrongBodyLabel("导出诊断包"))
+        exp_tip = CaptionLabel(
+            "把最近的日志与运行报告（截图 + HTML）打成一个 .7z，方便发给作者排障。"
+            "默认只含最近 1 天，超过 20 MB 会自动裁剪最老的内容。")
+        exp_tip.setWordWrap(True)
+        lay.addWidget(exp_tip)
+        self.export_btn = PushButton("导出诊断包")
+        self.export_btn.setFixedSize(120, 34)
+        self.export_btn.setCursor(Qt.PointingHandCursor)
+        self.export_btn.clicked.connect(self._on_export_diag)
+        lay.addWidget(self.export_btn, 0, Qt.AlignLeft)
+        self.export_tip = CaptionLabel("")
+        self.export_tip.setWordWrap(True)
+        self.export_tip.setStyleSheet("color:#888780; font-size:11px;")
+        lay.addWidget(self.export_tip)
+
+        lay.addSpacing(10)
+        lay.addWidget(StrongBodyLabel("匿名错误上报"))
+        tip_t = CaptionLabel(
+            "开启后，程序崩溃时会把「版本号 + 错误类型 + 调用栈」发给作者，用于修 bug。"
+            "路径、用户名、CDK、邮箱在发送前一律替换成占位符。默认关闭。\n"
+            "注意：还需在 config.json 填 telemetry.endpoint 才会真的发送；"
+            "没填的话数据只会落在本地 logs/error.log。可用下面的「发送测试上报」自检链路。")
+        tip_t.setWordWrap(True)
+        lay.addWidget(tip_t)
+
+        tcfg = cfg.get("telemetry") or {}
+        self.tele_chk = CheckBox("允许匿名上报错误（帮助改进）")
+        self.tele_chk.setCursor(Qt.PointingHandCursor)
+        self.tele_chk.setChecked(bool(tcfg.get("enabled")))
+        self.tele_chk.stateChanged.connect(self._on_tele_toggle)
+        lay.addWidget(self.tele_chk)
+
+        self.tele_ping_chk = CheckBox("同时发送启动计数（统计有多少人在用）")
+        self.tele_ping_chk.setCursor(Qt.PointingHandCursor)
+        self.tele_ping_chk.setChecked(bool(tcfg.get("ping")))
+        self.tele_ping_chk.setEnabled(bool(tcfg.get("enabled")))
+        self.tele_ping_chk.stateChanged.connect(self._on_tele_toggle)
+        lay.addWidget(self.tele_ping_chk)
+
+        self.tele_tip = CaptionLabel("")
+        self.tele_tip.setWordWrap(True)
+        self.tele_tip.setStyleSheet("color:#888780; font-size:11px;")
+        lay.addWidget(self.tele_tip)
+        self._refresh_tele_tip()
 
         # 「发送测试」按钮：不部署服务端也能验通路。
         # 它起一个本机假接收端，用真实发送逻辑打一条样本过去，然后回显收到的内容。
@@ -15243,7 +15434,7 @@ class SettingsPage(QWidget):
         self.tele_real_btn = PushButton("测试已配置的端点")
         self.tele_real_btn.setFixedHeight(30)
         self.tele_real_btn.setCursor(Qt.PointingHandCursor)
-        ep_now = str((self._read_cfg().get("telemetry") or {}).get("endpoint") or "").strip()
+        ep_now = str((cfg.get("telemetry") or {}).get("endpoint") or "").strip()
         self.tele_real_btn.setEnabled(bool(ep_now))
         self.tele_real_btn.setToolTip(
             ("打真实端点：%s" % ep_now) if ep_now else
@@ -15251,53 +15442,29 @@ class SettingsPage(QWidget):
         self.tele_real_btn.clicked.connect(self._on_tele_real_test)
         row_tt.addWidget(self.tele_real_btn)
         row_tt.addStretch(1)
-        root.addLayout(row_tt)
+        lay.addLayout(row_tt)
 
         self.tele_test_out = CaptionLabel("")
         self.tele_test_out.setWordWrap(True)
         self.tele_test_out.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.tele_test_out.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.tele_test_out)
+        lay.addWidget(self.tele_test_out)
 
-        # ---------- AUTO-MAS 任务编排（融合集成）----------
-        root.addSpacing(18)
-        root.addWidget(StrongBodyLabel("AUTO-MAS 任务编排"))
-        tip_mas = CaptionLabel(
-            "聚合启动器内置的自动化工具引擎，支持多账号\n"
-            "任务队列、调度编排与脚本管理。常驻后台约 20MB 内存。")
-        tip_mas.setWordWrap(True)
-        root.addWidget(tip_mas)
-
-        self.mas_enabled_chk = CheckBox("启用 AUTO-MAS 任务编排")
-        self.mas_enabled_chk.setCursor(Qt.PointingHandCursor)
-        cfg = self._read_cfg()
-        mas_enabled = bool(cfg.get("mas_enabled", True))
-        self.mas_enabled_chk.setChecked(mas_enabled)
-        self.mas_enabled_chk.stateChanged.connect(self._on_mas_toggle)
-        root.addWidget(self.mas_enabled_chk)
-
-        mas_status = CaptionLabel("")
-        mas_status.setStyleSheet("color:#8a8d96; font-size:11px; margin-top:-14px;")
-        mas_status.setText("已禁用 · 点击「启用」后常驻后台")
-        mas_status.setVisible(not mas_enabled)
-        root.addWidget(mas_status)
-        self.mas_status_lbl = mas_status
-        self.mas_state_locked = not mas_enabled  # 初始化状态锁
-
+    # ---------- 账号与工具：GitHub 账号 + AUTO-MAS ----------
+    def _build_account(self, lay, cfg):
         # ---------- GitHub 账号 ----------
-        root.addSpacing(18)
-        root.addWidget(StrongBodyLabel("GitHub 账号"))
+        lay.addWidget(StrongBodyLabel("GitHub 账号"))
         tip_g = CaptionLabel(
             "登录后 GitHub API 配额从 60 次/小时提升到 5000 次/小时，"
             "助手的星标、提交数、问题列表能拉得更勤更全（几十个预约项目也够用）。"
             "令牌只加密存在本机，不写进 config.json，也不随任何上报发出。")
         tip_g.setWordWrap(True)
-        root.addWidget(tip_g)
+        lay.addWidget(tip_g)
 
         self.gh_state = CaptionLabel("")
         self.gh_state.setWordWrap(True)
         self.gh_state.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.gh_state)
+        lay.addWidget(self.gh_state)
 
         row_g = QHBoxLayout()
         row_g.setSpacing(8)
@@ -15317,7 +15484,7 @@ class SettingsPage(QWidget):
         self.gh_clear_btn.setCursor(Qt.PointingHandCursor)
         self.gh_clear_btn.clicked.connect(self._on_github_clear)
         row_g.addWidget(self.gh_clear_btn)
-        root.addLayout(row_g)
+        lay.addLayout(row_g)
 
         row_g2 = QHBoxLayout()
         row_g2.setSpacing(8)
@@ -15333,19 +15500,37 @@ class SettingsPage(QWidget):
         self.gh_quota_btn.clicked.connect(self._on_github_quota)
         row_g2.addWidget(self.gh_quota_btn)
         row_g2.addStretch(1)
-        root.addLayout(row_g2)
+        lay.addLayout(row_g2)
 
         self.gh_msg = CaptionLabel("")
         self.gh_msg.setWordWrap(True)
         self.gh_msg.setStyleSheet("color:#888780; font-size:11px;")
-        root.addWidget(self.gh_msg)
+        lay.addWidget(self.gh_msg)
         self._refresh_github_state()
 
-        # 线程句柄：页面常驻，worker 必须挂在 self 上防被 GC
-        self._self_worker = None
-        self._self_dl_worker = None
-        self._self_info = None
-        self._gh_worker = None
+        # ---------- AUTO-MAS 任务编排（融合集成）----------
+        lay.addSpacing(18)
+        lay.addWidget(StrongBodyLabel("AUTO-MAS 任务编排"))
+        tip_mas = CaptionLabel(
+            "聚合启动器内置的自动化工具引擎，支持多账号\n"
+            "任务队列、调度编排与脚本管理。常驻后台约 20MB 内存。")
+        tip_mas.setWordWrap(True)
+        lay.addWidget(tip_mas)
+
+        self.mas_enabled_chk = CheckBox("启用 AUTO-MAS 任务编排")
+        self.mas_enabled_chk.setCursor(Qt.PointingHandCursor)
+        mas_enabled = bool(cfg.get("mas_enabled", True))
+        self.mas_enabled_chk.setChecked(mas_enabled)
+        self.mas_enabled_chk.stateChanged.connect(self._on_mas_toggle)
+        lay.addWidget(self.mas_enabled_chk)
+
+        mas_status = CaptionLabel("")
+        mas_status.setStyleSheet("color:#8a8d96; font-size:11px; margin-top:-14px;")
+        mas_status.setText("已禁用 · 点击「启用」后常驻后台")
+        mas_status.setVisible(not mas_enabled)
+        lay.addWidget(mas_status)
+        self.mas_status_lbl = mas_status
+        self.mas_state_locked = not mas_enabled  # 初始化状态锁
 
     def _refresh_tele_tip(self):
         """提示当前是「真的会发」还是「没配端点所以实际不发」，避免误导。"""
@@ -17836,16 +18021,19 @@ class SettingsDialog(QDialog):
     """独立设置窗口：包住常驻的 SettingsPage。
 
     为什么独立成窗：设置内容较长，塞主窗口堆叠页里要么撑出滚动条、
-    要么在窗口变矮时把分区压扁；独立窗尺寸自定（默认 780x720，可自由缩放、
-    可最大化），形态也与 TapTap/WeGame 的设置一致。SettingsPage 实例
-    常驻主窗口（self-update 静默检查等直接引用它），对话框只借用显示。
+    要么在窗口变矮时把分区压扁；独立窗尺寸自定（可自由缩放、可最大化），
+    形态也与 TapTap/WeGame 的设置一致。SettingsPage 实例常驻主窗口
+    （self-update 静默检查等直接引用它），对话框只借用显示。
+
+    设置页自带左侧分类导航 + 右侧分区滚动，**外面不再套滚动容器**：
+    套两层会出现双滚动条，而且外层限宽会把导航栏挤扁。
     """
 
     def __init__(self, page, parent=None):
         super().__init__(parent)
         self.setWindowTitle("设置")
-        self.resize(780, 720)
-        self.setMinimumSize(560, 420)
+        self.resize(900, 660)
+        self.setMinimumSize(720, 460)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         # 单例复用（close 只隐藏不销毁），下次打开秒现且保留滚动位置
         self.setAttribute(Qt.WA_DeleteOnClose, False)
@@ -17853,8 +18041,7 @@ class SettingsDialog(QDialog):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        # 复用统一的滚动容器：内容超出窗口高度就滚动，绝不挤压分区
-        v.addWidget(_make_scroll_page(page, max_width=760))
+        v.addWidget(page, 1)
 
         page.show()  # 页面此前在 stack 里可能处于隐藏态
 
