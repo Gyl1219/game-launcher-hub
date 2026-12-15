@@ -12939,6 +12939,13 @@ class _ClickableRow(QWidget):
         super().__init__(parent)
         self._key = key
         self.setCursor(Qt.PointingHandCursor)
+        # 悬停预选高亮：自定义 QWidget 子类必须声明 styled background，
+        # QSS 的 :hover 背景才会被绘制（与侧栏 NavButton 对齐）
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setStyleSheet(
+            "_ClickableRow{background:transparent; border-radius:6px;}"
+            "_ClickableRow:hover{background:rgba(255,255,255,0.09);}")
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton:
