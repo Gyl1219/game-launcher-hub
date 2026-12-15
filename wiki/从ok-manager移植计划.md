@@ -157,3 +157,4 @@ D:\OKApps\launcher\
 
 - 2026-12-13：第 1 批 运行报告体系 → `launcher_reports/`（v1.6.0 已发）
 - 2026-12-14：第 2 批 定时运行与电源管理 → `launcher_schedule/`（`planner.py` / `daily_reset.py` / `win32.py`）+ 设置页「定时运行设置…」+ 启动器 `--wake` 入口
+- 2026-12-16：第 6 批 消息通知 → `launcher_notify/`（11 种渠道 + 触发时机 + HTML 报告内嵌 + OneBot 校验与脱敏）+ 设置页「消息通知」分区

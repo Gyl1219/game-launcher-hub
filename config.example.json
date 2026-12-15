@@ -14,6 +14,13 @@
     "ping": false,
     "endpoint": ""
   },
+  "_comment_notifications": "消息通知（可选）：助手运行结束时推送到手机/聊天。trigger = always（每次都推）/ problems（有问题才推）/ failures（只在失败时推）；send_detailed_report 是否附带 HTML 运行报告（含截图）；notify_start 启动助手时也推一条；channels 里每条是一个渠道（type 为 system/smtp/serverchan/pushplus/wecom/dingtalk/feishu/bark/discord/onebot/custom_webhook），按需填 url/token/secret/smtp_* 等字段。含令牌/密码，只存在本机 config.json，不要外传。",
+  "notifications": {
+    "trigger": "always",
+    "send_detailed_report": true,
+    "notify_start": false,
+    "channels": []
+  },
   "_comment_schedule": "定时运行（可选）：enabled 总开关；entries 每条 = 助手 key + 星期(mon..sun) + 时间(HH:MM)；wake_to_run 用 Windows 计划任务唤醒电脑；wake_lead_minutes 提前几分钟唤醒；daily_reset_hour 游戏日重置点；last_fired 由程序自动维护，不用手改。",
   "schedule": {
     "enabled": false,

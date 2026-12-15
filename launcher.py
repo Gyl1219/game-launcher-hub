@@ -105,6 +105,13 @@ try:
 except Exception:                                  # 模块缺失时启动器照常工作
     _schedule = None
 
+# ===== 消息通知（第 6 批，从 ok-manager 移植，独立模块 launcher_notify/）=====
+# 运行结束按设置推送到手机/聊天（系统/邮件/Server酱/PushPlus/企微/钉钉/飞书/Bark/Discord/OneBot/Webhook）。
+try:
+    import launcher_notify as _notify
+except Exception:                                  # 模块缺失时启动器照常工作
+    _notify = None
+
 # 启动器自身的增量更新（update.7z → 退出后替换 → 自动重启）
 try:
     import selfupdate as _selfupdate
@@ -9164,6 +9171,7 @@ class AppCard(CardWidget):
                 self.status_label.setText("已发起启动（等待窗口出现）")
                 QTimer.singleShot(5000, lambda: self.status_label.setText(""))
                 self._start_run_monitor(proc_holder, app)
+                self._notify_start_async(app)
             return
 
         main_script = (self.profile or {}).get("main_script", "main.py")
@@ -9196,6 +9204,7 @@ class AppCard(CardWidget):
             # 5 秒后清空，避免与徽章长期 1:1 复读"运行中"造成信息冗余
             QTimer.singleShot(5000, lambda: self.status_label.setText(""))
             self._start_run_monitor(proc_holder, app)
+            self._notify_start_async(app)
 
     # ===== 运行报告：助手跑完产出截图 + HTML 报告 =====
     def _start_run_monitor(self, proc_holder, app):
@@ -9250,6 +9259,7 @@ class AppCard(CardWidget):
             pass
         try:
             if _reports is None:
+                self._notify_run_finished(app, outcome, detail, summary, report_dir)
                 return
             key = app.get("key", "")
             display = app.get("display", key)
@@ -9282,6 +9292,7 @@ class AppCard(CardWidget):
                 "logical_date": _ld,
             })
             _reports.prune_history()
+            self._notify_run_finished(app, outcome, detail, summary, report_dir)
         except Exception:
             pass
 
@@ -10067,6 +10078,8 @@ class NavButton(QWidget):
         super().__init__()
         self.key = key
         self.setCursor(Qt.PointingHandCursor)
+        # 自定义 QWidget 子类要开这个属性，QSS 的 :hover 背景才会被绘制
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 12, 0)
@@ -10146,7 +10159,7 @@ class NavButton(QWidget):
         else:
             self.setStyleSheet(
                 "NavButton { background:transparent; border-radius:%dpx; }"
-                "NavButton:hover { background-color:rgba(255,255,255,0.05); }"
+                "NavButton:hover { background-color:rgba(255,255,255,0.11); }"
                 % br)
             self._bar.setStyleSheet("background:transparent; border-radius:1px;")
             self._label.setStyleSheet(
@@ -14972,6 +14985,9 @@ class SettingsNavItem(QWidget):
         super().__init__()
         self.key = key
         self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(text)
+        # 自定义 QWidget 子类要开这个属性，QSS 的 :hover 背景才会被绘制
+        self.setAttribute(Qt.WA_StyledBackground, True)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 0, 10, 0)
@@ -15007,7 +15023,7 @@ class SettingsNavItem(QWidget):
         else:
             self.setStyleSheet(
                 "SettingsNavItem { background:transparent; border-radius:6px; }"
-                "SettingsNavItem:hover { background:rgba(127,127,127,0.12); }")
+                "SettingsNavItem:hover { background:rgba(127,127,127,0.18); }")
             self._label.setStyleSheet(
                 "color:%s; font-size:13px; background:transparent;"
                 % _nav_fg(dark=False))
@@ -15064,6 +15080,194 @@ class SettingsNav(QWidget):
         return ""
 
 
+class NotifyChannelDialog(QDialog):
+    """添加/编辑一个通知渠道。字段按渠道类型显示/隐藏。"""
+
+    _FIELD_LABELS = {
+        "url": "地址",
+        "token": "Token / SendKey / 设备 key",
+        "secret": "签名密钥（可选）",
+        "topic": "群组 topic（可选）",
+        "smtp_host": "SMTP 服务器",
+        "smtp_port": "端口",
+        "smtp_user": "发件邮箱",
+        "smtp_password": "密码 / 授权码",
+        "smtp_to": "收件人（留空=发给自己）",
+        "qq_user_ids": "QQ 号（逗号分隔）",
+        "qq_group_ids": "QQ 群号（逗号分隔）",
+        "method": "请求方法",
+        "headers": "自定义请求头（JSON，可选）",
+        "template": "请求体模板（可选）",
+    }
+
+    _TYPE_FIELDS = {
+        "system": (),
+        "smtp": ("smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_to"),
+        "serverchan": ("token",),
+        "pushplus": ("token", "topic"),
+        "wecom": ("url",),
+        "dingtalk": ("url", "secret"),
+        "feishu": ("url", "secret"),
+        "bark": ("url", "token"),
+        "discord": ("url",),
+        "onebot": ("url", "token", "qq_user_ids", "qq_group_ids"),
+        "custom_webhook": ("url", "method", "headers", "template"),
+    }
+
+    _HINTS = {
+        "system": "用启动器托盘弹出 Windows 系统通知（需要托盘图标可用）。",
+        "smtp": "QQ/163 邮箱请填授权码，不是登录密码。端口 465=SSL，587=STARTTLS。",
+        "serverchan": "SendKey 到 sct.ftqq.com 获取（支持 sctp 开头的 Server酱³ key）。",
+        "pushplus": "token 到 pushplus.plus 获取；填了 topic 会发到群组。",
+        "wecom": "企业微信群机器人 webhook 地址。",
+        "dingtalk": "钉钉自定义机器人 webhook 地址；开了加签就填密钥。",
+        "feishu": "飞书/Lark 自定义机器人 webhook 地址；开了签名校验就填密钥。",
+        "bark": "设备 key；自建服务器可填地址，留空用 https://api.day.app。",
+        "discord": "频道 Webhook URL（附带报告时会以文件上传）。",
+        "onebot": "OneBot v11 HTTP API 地址，如 http://127.0.0.1:3000（NapCat / LLOneBot / Lagrange）。",
+        "custom_webhook": "模板可用 {title} {content} {markdown} {html} {short} {outcome} {datetime} {date} {time}。",
+    }
+
+    def __init__(self, channel=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("通知渠道")
+        self.resize(580, 520)
+        self.setMinimumSize(540, 460)
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
+        self._channel = None
+        try:
+            ch = _notify.normalize_channel(channel) if _notify is not None else {}
+        except Exception:
+            ch = {}
+        self._orig = dict(ch)
+        types = _notify.CHANNEL_TYPES if _notify is not None else (("wecom", "企业微信"),)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 16, 20, 14)
+        root.setSpacing(8)
+        root.addWidget(StrongBodyLabel("通知渠道"))
+
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        trow.addWidget(CaptionLabel("类型"))
+        self.type_combo = ComboBox()
+        type_keys = []
+        for key, label in types:
+            self.type_combo.addItem(label, userData=key)
+            type_keys.append(key)
+        cur_type = str(ch.get("type") or "wecom")
+        self.type_combo.setCurrentIndex(type_keys.index(cur_type) if cur_type in type_keys else 0)
+        self.type_combo.currentIndexChanged.connect(self._on_type_changed)
+        trow.addWidget(self.type_combo)
+        trow.addSpacing(10)
+        trow.addWidget(CaptionLabel("名称（可选）"))
+        self.name_edit = LineEdit()
+        self.name_edit.setPlaceholderText("留空用类型名")
+        self.name_edit.setText(str(ch.get("name") or ""))
+        trow.addWidget(self.name_edit, 1)
+        root.addLayout(trow)
+
+        self.hint = CaptionLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color:#888780; font-size:11px;")
+        root.addWidget(self.hint)
+
+        self._fields = {}
+        self._rows = {}
+        box = QVBoxLayout()
+        box.setSpacing(6)
+        root.addLayout(box)
+        for key, label in self._FIELD_LABELS.items():
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            lbl = CaptionLabel(label)
+            lbl.setFixedWidth(130)
+            row.addWidget(lbl)
+            if key == "smtp_password":
+                w = LineEdit()
+                w.setEchoMode(LineEdit.EchoMode.Password)
+            elif key == "method":
+                w = ComboBox()
+                w.addItem("POST", userData="POST")
+                w.addItem("GET", userData="GET")
+            else:
+                w = LineEdit()
+            if key == "method":
+                cur_m = str(ch.get(key) or "POST").upper()
+                w.setCurrentIndex(1 if cur_m == "GET" else 0)
+            else:
+                w.setText(str(ch.get(key) or ""))
+                if key == "template":
+                    w.setPlaceholderText('{"title": "{title}", "content": "{content}"}')
+                elif key == "url" and cur_type in ("onebot",):
+                    w.setPlaceholderText("http://127.0.0.1:3000")
+                elif key == "url" and cur_type == "bark":
+                    w.setPlaceholderText("留空 = https://api.day.app")
+                elif key == "smtp_port":
+                    w.setPlaceholderText("465")
+            row.addWidget(w, 1)
+            holder = QWidget()
+            holder.setLayout(row)
+            box.addWidget(holder)
+            self._fields[key] = w
+            self._rows[key] = holder
+        root.addStretch(1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        cancel = PushButton("取消")
+        cancel.setFixedSize(96, 32)
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.clicked.connect(self.reject)
+        btns.addWidget(cancel)
+        save = PrimaryPushButton("保存")
+        save.setFixedSize(96, 32)
+        save.setCursor(Qt.PointingHandCursor)
+        save.clicked.connect(self._on_save)
+        btns.addWidget(save)
+        root.addLayout(btns)
+
+        self._on_type_changed()
+
+    def _type_key(self):
+        try:
+            return str(self.type_combo.currentData() or "wecom")
+        except Exception:
+            return "wecom"
+
+    def _on_type_changed(self, *_a):
+        t = self._type_key()
+        shown = set(self._TYPE_FIELDS.get(t, ()))
+        for key, holder in self._rows.items():
+            holder.setVisible(key in shown)
+        self.hint.setText(self._HINTS.get(t, ""))
+
+    def _on_save(self):
+        try:
+            base = _notify.normalize_channel(self._orig if isinstance(self._orig, dict) else None)
+            base["type"] = self._type_key()
+            base["name"] = str(self.name_edit.text() or "").strip()
+            for key, w in self._fields.items():
+                if key == "method":
+                    base[key] = str(w.currentData() or "POST")
+                else:
+                    val = str(w.text() or "").strip()
+                    if key == "smtp_port":
+                        try:
+                            val = int(val) if val else 465
+                        except Exception:
+                            val = 465
+                    base[key] = val
+            self._channel = base
+            self.accept()
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", str(e))
+
+    def channel(self):
+        """返回规整后的渠道配置 dict。"""
+        return self._channel or {}
+
+
 class SettingsPage(QWidget):
     """设置页：左侧分类导航 + 右侧分区内容（常驻表单，读写同一个 config.json）。
 
@@ -15074,10 +15278,13 @@ class SettingsPage(QWidget):
     取代原来「连弹两个 QInputDialog」的 open_settings，读写的是同一个 config.json。
     """
 
+    _notify_test_done = Signal(str, str)   # (渠道名, 结果文本；空=成功)
+
     SECTIONS = (
         ("general", "常规", FluentIcon.HOME),
         ("download", "下载源", FluentIcon.CLOUD_DOWNLOAD),
         ("schedule", "定时运行", FluentIcon.CALENDAR),
+        ("notify", "消息通知", FluentIcon.MESSAGE),
         ("update", "更新", FluentIcon.UPDATE),
         ("privacy", "诊断与隐私", FluentIcon.INFO),
         ("account", "账号与工具", FluentIcon.PEOPLE),
@@ -15108,9 +15315,13 @@ class SettingsPage(QWidget):
         self._build_general(lays["general"], cfg)
         self._build_download(lays["download"], cfg)
         self._build_schedule(lays["schedule"], cfg)
+        self._build_notify(lays["notify"], cfg)
         self._build_update(lays["update"], cfg)
         self._build_privacy(lays["privacy"], cfg)
         self._build_account(lays["account"], cfg)
+
+        self._system_notify = None
+        self._notify_test_done.connect(self._on_notify_test_done)
 
         self._nav.select("general")
         self._stack.setCurrentIndex(0)
@@ -15312,6 +15523,238 @@ class SettingsPage(QWidget):
         self.schedule_summary.setStyleSheet("color:#888780; font-size:11px;")
         lay.addWidget(self.schedule_summary)
         self._refresh_schedule_summary()
+
+    # ---------- 消息通知 ----------
+    def _build_notify(self, lay, cfg):
+        if _notify is None:
+            lay.addWidget(CaptionLabel("消息通知模块缺失（launcher_notify/）。"))
+            self._notify_rows_box = QVBoxLayout()
+            return
+        lay.addWidget(StrongBodyLabel("消息通知"))
+        tip = CaptionLabel(
+            "助手运行结束时推送到手机/聊天：支持系统通知、邮件、Server酱、PushPlus、"
+            "企业微信、钉钉、飞书、Bark、Discord、OneBot(QQ)、自定义 Webhook。"
+            "配置只存本机 config.json（含令牌/密码，注意不要外传）。")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        row = QHBoxLayout()
+        lbl = CaptionLabel("推送时机")
+        lbl.setStyleSheet("color:#888780; font-size:12px;")
+        row.addWidget(lbl)
+        row.addStretch(1)
+        self.notify_trigger_seg = SegmentedWidget()
+        for _k, _label in _notify.TRIGGERS:
+            self.notify_trigger_seg.addItem(_k, _label)
+        _ns = (cfg.get("notifications") or {})
+        _cur = str(_ns.get("trigger") or "always")
+        self.notify_trigger_seg.setCurrentItem(
+            _cur if _cur in _notify.TRIGGER_KEYS else "always")
+        self.notify_trigger_seg.currentItemChanged.connect(self._on_notify_settings_changed)
+        row.addWidget(self.notify_trigger_seg)
+        lay.addLayout(row)
+
+        self.notify_report_chk = CheckBox("附带详细运行报告（HTML，含截图）")
+        self.notify_report_chk.setCursor(Qt.PointingHandCursor)
+        self.notify_report_chk.setChecked(_ns.get("send_detailed_report", True) is not False)
+        self.notify_report_chk.stateChanged.connect(self._on_notify_settings_changed)
+        lay.addWidget(self.notify_report_chk)
+
+        self.notify_start_chk = CheckBox("启动助手时也推送一条")
+        self.notify_start_chk.setCursor(Qt.PointingHandCursor)
+        self.notify_start_chk.setChecked(bool(_ns.get("notify_start")))
+        self.notify_start_chk.stateChanged.connect(self._on_notify_settings_changed)
+        lay.addWidget(self.notify_start_chk)
+
+        lay.addSpacing(8)
+        lay.addWidget(StrongBodyLabel("推送渠道"))
+        self._notify_rows_box = QVBoxLayout()
+        self._notify_rows_box.setSpacing(4)
+        lay.addLayout(self._notify_rows_box)
+
+        add_row = QHBoxLayout()
+        self.notify_add_btn = PushButton("+ 添加渠道")
+        self.notify_add_btn.setFixedHeight(32)
+        self.notify_add_btn.setCursor(Qt.PointingHandCursor)
+        self.notify_add_btn.clicked.connect(self._on_notify_add)
+        add_row.addWidget(self.notify_add_btn)
+        add_row.addStretch(1)
+        lay.addLayout(add_row)
+
+        self.notify_msg = CaptionLabel("")
+        self.notify_msg.setWordWrap(True)
+        self.notify_msg.setStyleSheet("color:#888780; font-size:11px;")
+        lay.addWidget(self.notify_msg)
+        self._refresh_notify_channels()
+
+    def set_system_notify(self, cb):
+        """Launcher 注入：系统通知回调（GUI 线程弹托盘气泡）。"""
+        self._system_notify = cb
+
+    def _write_cfg(self, cfg):
+        try:
+            with open(self._cfg_path(), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", "写 config.json 失败：%s" % e)
+            return False
+
+    def _on_notify_settings_changed(self, *_a):
+        try:
+            cfg = self._read_cfg()
+            ns = cfg.get("notifications") if isinstance(cfg.get("notifications"), dict) else {}
+            ns["trigger"] = str(self.notify_trigger_seg.currentRouteKey() or "always")
+            ns["send_detailed_report"] = bool(self.notify_report_chk.isChecked())
+            ns["notify_start"] = bool(self.notify_start_chk.isChecked())
+            if not isinstance(ns.get("channels"), list):
+                ns["channels"] = []
+            cfg["notifications"] = ns
+            self._write_cfg(cfg)
+        except Exception:
+            pass
+
+    def _notify_channels_now(self):
+        try:
+            ns = self._read_cfg().get("notifications") or {}
+            chs = ns.get("channels") if isinstance(ns, dict) else []
+            return [c for c in (chs or []) if isinstance(c, dict)]
+        except Exception:
+            return []
+
+    def _save_notify_channels(self, channels):
+        cfg = self._read_cfg()
+        ns = cfg.get("notifications") if isinstance(cfg.get("notifications"), dict) else {}
+        ns["channels"] = channels
+        ns.setdefault("trigger", "always")
+        ns.setdefault("send_detailed_report", True)
+        ns.setdefault("notify_start", False)
+        cfg["notifications"] = ns
+        return self._write_cfg(cfg)
+
+    def _refresh_notify_channels(self):
+        lay = self._notify_rows_box
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        chs = self._notify_channels_now()
+        if not chs:
+            empty = CaptionLabel("（还没有渠道，点下面「添加渠道」）")
+            empty.setStyleSheet("color:#888780; font-size:12px;")
+            lay.addWidget(empty)
+            return
+        for idx, ch in enumerate(chs):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            en = CheckBox("")
+            en.setChecked(bool(ch.get("enabled", True)))
+            en.setToolTip("启用此渠道")
+            en.setCursor(Qt.PointingHandCursor)
+            en.stateChanged.connect(lambda _s, i=idx, cb=en: self._on_notify_toggle(i, cb))
+            row.addWidget(en)
+            nm = CaptionLabel(_notify.display_name(ch))
+            nm.setStyleSheet("font-size:13px;")
+            row.addWidget(nm)
+            tlabel = CaptionLabel(_notify.CHANNEL_LABELS.get(str(ch.get("type") or ""), ""))
+            tlabel.setStyleSheet("color:#888780; font-size:11px;")
+            row.addWidget(tlabel)
+            row.addStretch(1)
+            tb = PushButton("测试")
+            tb.setFixedHeight(28)
+            tb.setCursor(Qt.PointingHandCursor)
+            tb.clicked.connect(lambda _c=False, cc=dict(ch): self._on_notify_test(cc))
+            row.addWidget(tb)
+            eb = PushButton("编辑")
+            eb.setFixedHeight(28)
+            eb.setCursor(Qt.PointingHandCursor)
+            eb.clicked.connect(lambda _c=False, i=idx: self._on_notify_edit(i))
+            row.addWidget(eb)
+            db = PushButton("删除")
+            db.setFixedHeight(28)
+            db.setCursor(Qt.PointingHandCursor)
+            db.clicked.connect(lambda _c=False, i=idx: self._on_notify_remove(i))
+            row.addWidget(db)
+            wrap = QWidget()
+            wrap.setLayout(row)
+            lay.addWidget(wrap)
+
+    def _on_notify_toggle(self, idx, chk):
+        chs = self._notify_channels_now()
+        if 0 <= idx < len(chs):
+            chs[idx] = _notify.normalize_channel(chs[idx])
+            chs[idx]["enabled"] = bool(chk.isChecked())
+            self._save_notify_channels(chs)
+
+    def _on_notify_add(self):
+        if _notify is None:
+            return
+        try:
+            dlg = NotifyChannelDialog(None, self.window())
+            if dlg.exec():
+                chs = self._notify_channels_now()
+                chs.append(_notify.normalize_channel(dlg.channel()))
+                if self._save_notify_channels(chs):
+                    self._refresh_notify_channels()
+                    self.notify_msg.setText("已添加渠道。")
+        except Exception as e:
+            QMessageBox.warning(self, "消息通知", str(e))
+
+    def _on_notify_edit(self, idx):
+        if _notify is None:
+            return
+        chs = self._notify_channels_now()
+        if not (0 <= idx < len(chs)):
+            return
+        try:
+            dlg = NotifyChannelDialog(chs[idx], self.window())
+            if dlg.exec():
+                chs[idx] = _notify.normalize_channel(dlg.channel())
+                if self._save_notify_channels(chs):
+                    self._refresh_notify_channels()
+                    self.notify_msg.setText("已保存渠道。")
+        except Exception as e:
+            QMessageBox.warning(self, "消息通知", str(e))
+
+    def _on_notify_remove(self, idx):
+        chs = self._notify_channels_now()
+        if not (0 <= idx < len(chs)):
+            return
+        if QMessageBox.question(self, "删除渠道",
+                                "确定删除「%s」？" % _notify.display_name(chs[idx])) != QMessageBox.Yes:
+            return
+        chs.pop(idx)
+        if self._save_notify_channels(chs):
+            self._refresh_notify_channels()
+            self.notify_msg.setText("已删除渠道。")
+
+    def _on_notify_test(self, ch):
+        if _notify is None:
+            return
+        name = _notify.display_name(ch)
+        self.notify_msg.setStyleSheet("color:#888780; font-size:11px;")
+        self.notify_msg.setText("正在向「%s」发送测试通知…" % name)
+        cb = getattr(self, "_system_notify", None)
+
+        def _work():
+            try:
+                err = _notify.send_test(ch, system_notify=cb,
+                                        log_dir=os.path.join(LAUNCHER_DIR, "logs"))
+            except Exception as e:
+                err = str(e)
+            self._notify_test_done.emit(name, err or "")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_notify_test_done(self, name, err):
+        if err:
+            self.notify_msg.setStyleSheet("color:#c0392b; font-size:11px;")
+            self.notify_msg.setText("测试「%s」失败：%s" % (name, err))
+        else:
+            self.notify_msg.setStyleSheet("color:#2e7d32; font-size:11px;")
+            self.notify_msg.setText("测试「%s」成功，请查看手机/邮箱/聊天。" % name)
 
     # ---------- 更新：启动器自身 + 检查间隔 ----------
     def _build_update(self, lay, cfg):
@@ -18146,6 +18589,12 @@ class _CloseChoiceDialog(QDialog):
                 self.remember_chk.isChecked())
 
 
+class _NotifyBridge(QObject):
+    """把后台线程里的系统通知请求转回 GUI 线程（托盘气泡只能在 GUI 线程弹）。"""
+
+    system = Signal(str, str)
+
+
 class Launcher(QWidget):
     def __init__(self):
         super().__init__()
@@ -18163,6 +18612,10 @@ class Launcher(QWidget):
         self._tray_force_exit = False
         self._tray_minimized = False
         self._tray = _TrayIcon(self)
+
+        # 消息通知的系统通道：后台线程 emit → 队列到 GUI 线程 → 托盘通知
+        self._notify_bridge = _NotifyBridge(self)
+        self._notify_bridge.system.connect(self._show_system_notify)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -18206,6 +18659,7 @@ class Launcher(QWidget):
 
         # 3) 设置页
         self.settings_page = SettingsPage()
+        self.settings_page.set_system_notify(self._notify_system_cb())
 
         # 3b) AUTO-MAS 融合页（原生界面，见文件上方 MasPage）
         #     常驻 stack：切页不销毁，后端进程也不会因为离开页面被停掉。
@@ -18340,6 +18794,59 @@ class Launcher(QWidget):
                 bool(sch.get("wake_to_run")),
                 bool(sch.get("enabled")),
             )
+        except Exception:
+            pass
+
+    # ===== 消息通知（第 6 批，从 ok-manager 移植）=====
+    def _notify_system_cb(self):
+        """给通知模块的系统通知回调：后台线程 emit → GUI 线程弹托盘气泡。"""
+        return lambda title, body: self._notify_bridge.system.emit(
+            str(title or ""), str(body or ""))
+
+    def _show_system_notify(self, title, body):
+        """GUI 线程里弹 Windows 通知（托盘气泡）。"""
+        try:
+            if self._tray is not None:
+                self._tray.showMessage(title, body, QSystemTrayIcon.Information, 15000)
+        except Exception:
+            pass
+
+    def _notify_run_finished(self, app, outcome, detail, summary, report_dir):
+        """运行结束按设置推通知（后台线程，失败只写 logs/notifications.log）。"""
+        if _notify is None:
+            return
+        try:
+            settings = (_load_cfg_safe().get("notifications") or {})
+            entry = {
+                "key": app.get("key", ""),
+                "display": app.get("display", app.get("key", "")),
+                "outcome": outcome,
+                "detail": detail or "",
+                "duration": summary.get("duration", 0.0),
+                "started_at": summary.get("started_at", 0.0),
+                "ended_at": summary.get("ended_at", 0.0),
+                "exit_code": summary.get("exit_code"),
+                "errors": summary.get("errors") or [],
+                "report_dir": report_dir,
+            }
+            _notify.notify_run_async(
+                entry, settings, system_notify=self._notify_system_cb(),
+                log_dir=os.path.join(LAUNCHER_DIR, "logs"))
+        except Exception:
+            pass
+
+    def _notify_start_async(self, app):
+        """「助手已启动」推送（settings.notify_start 为真才发）。"""
+        if _notify is None:
+            return
+        try:
+            settings = (_load_cfg_safe().get("notifications") or {})
+            if not settings.get("notify_start"):
+                return
+            _notify.notify_start_async(
+                app.get("display") or app.get("key") or "助手",
+                settings, system_notify=self._notify_system_cb(),
+                log_dir=os.path.join(LAUNCHER_DIR, "logs"))
         except Exception:
             pass
 
